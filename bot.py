@@ -1,11 +1,13 @@
 import os
 import io
+import re
 import json
 import gzip
 import logging
 import numpy as np
 import cv2
 from PIL import Image
+from svgpathtools import svgstr2paths, CubicBezier, QuadraticBezier, Line, Arc
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -43,6 +45,236 @@ def get_user_config(user_id: int) -> dict:
             "is_emoji": False,
         }
     return user_settings[user_id]
+
+
+def parse_svg_color(color_str: str):
+    """Преобразует HEX или rgb() цвет из SVG в нормализованный [r, g, b, 1]."""
+    if not color_str:
+        return [0.0, 0.0, 0.0, 1]
+    c = color_str.strip().lower()
+    if c in ("none", "transparent"):
+        return None
+    if c.startswith("#"):
+        hex_val = c.lstrip("#")
+        if len(hex_val) == 3:
+            hex_val = "".join(ch * 2 for ch in hex_val)
+        if len(hex_val) >= 6:
+            r = int(hex_val[0:2], 16) / 255.0
+            g = int(hex_val[2:4], 16) / 255.0
+            b = int(hex_val[4:6], 16) / 255.0
+            return [round(r, 4), round(g, 4), round(b, 4), 1]
+    rgb_match = re.match(r"rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)", c)
+    if rgb_match:
+        r, g, b = [int(x) / 255.0 for x in rgb_match.groups()]
+        return [round(r, 4), round(g, 4), round(b, 4), 1]
+    named = {
+        "black": [0.0, 0.0, 0.0, 1],
+        "white": [1.0, 1.0, 1.0, 1],
+        "red": [1.0, 0.0, 0.0, 1],
+        "green": [0.0, 0.5, 0.0, 1],
+        "blue": [0.0, 0.0, 1.0, 1],
+        "yellow": [1.0, 1.0, 0.0, 1],
+    }
+    return named.get(c, [0.1, 0.1, 0.1, 1])
+
+
+def extract_attr_from_svg_dict(attr: dict, key: str):
+    """Извлекает атрибут напрямую или из inline style='...'."""
+    if key in attr and attr[key]:
+        return attr[key]
+    style = attr.get("style", "")
+    for part in style.split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            if k.strip() == key:
+                return v.strip()
+    return None
+
+
+def svg_to_lottie_shapes(svg_text: str, canvas_size: int = 512) -> list:
+    """Напрямую конвертирует векторные пути SVG в фигуры Lottie без растеризации."""
+    paths, attributes = svgstr2paths(svg_text)
+    if not paths:
+        return []
+
+    min_x, max_x, min_y, max_y = float("inf"), float("-inf"), float("inf"), float("-inf")
+    valid_items = []
+
+    for path, attr in zip(paths, attributes):
+        if len(path) == 0:
+            continue
+        fill_raw = extract_attr_from_svg_dict(attr, "fill")
+        stroke_raw = extract_attr_from_svg_dict(attr, "stroke")
+        fill_rgba = parse_svg_color(fill_raw) if fill_raw is not None else [0.0, 0.0, 0.0, 1]
+        stroke_rgba = parse_svg_color(stroke_raw) if stroke_raw else None
+
+        if fill_rgba is None and stroke_rgba is None:
+            continue
+
+        try:
+            xmin, xmax, ymin, ymax = path.bbox()
+            min_x = min(min_x, xmin)
+            max_x = max(max_x, xmax)
+            min_y = min(min_y, ymin)
+            max_y = max(max_y, ymax)
+            valid_items.append((path, attr, fill_rgba, stroke_rgba))
+        except Exception:
+            continue
+
+    if not valid_items or min_x == float("inf"):
+        return []
+
+    src_w = max(1e-3, max_x - min_x)
+    src_h = max(1e-3, max_y - min_y)
+    padding = canvas_size * 0.08
+    target_max = canvas_size - padding * 2
+    scale = min(target_max / src_w, target_max / src_h)
+
+    offset_x = (canvas_size - src_w * scale) / 2.0 - min_x * scale
+    offset_y = (canvas_size - src_h * scale) / 2.0 - min_y * scale
+
+    def tr_pt(z: complex):
+        return [
+            round(z.real * scale + offset_x, 2),
+            round(z.imag * scale + offset_y, 2),
+        ]
+
+    lottie_shapes = []
+
+    for path, attr, fill_rgba, stroke_rgba in valid_items:
+        subpaths = path.continuous_subpaths()
+        group_items = []
+
+        for sp in subpaths:
+            if len(sp) == 0:
+                continue
+            v_list = []
+            i_list = []
+            o_list = []
+
+            is_closed = sp.isclosed()
+
+            for seg in sp:
+                if isinstance(seg, CubicBezier):
+                    p0, c1, c2, p1 = seg.start, seg.control1, seg.control2, seg.end
+                elif isinstance(seg, QuadraticBezier):
+                    p0, q1, p1 = seg.start, seg.control, seg.end
+                    c1 = p0 + (2.0 / 3.0) * (q1 - p0)
+                    c2 = p1 + (2.0 / 3.0) * (q1 - p1)
+                elif isinstance(seg, Line):
+                    p0, p1 = seg.start, seg.end
+                    c1, c2 = p0, p1
+                elif isinstance(seg, Arc):
+                    cubics = seg.as_cubic_curves()
+                    for c_seg in cubics:
+                        cp0, cc1, cc2, cp1 = c_seg.start, c_seg.control1, c_seg.control2, c_seg.end
+                        vp0 = tr_pt(cp0)
+                        vc1 = tr_pt(cc1)
+                        vc2 = tr_pt(cc2)
+                        vp1 = tr_pt(cp1)
+                        if not v_list:
+                            v_list.append(vp0)
+                            i_list.append([0, 0])
+                            o_list.append([round(vc1[0] - vp0[0], 2), round(vc1[1] - vp0[1], 2)])
+                        else:
+                            o_list[-1] = [round(vc1[0] - v_list[-1][0], 2), round(vc1[1] - v_list[-1][1], 2)]
+                        v_list.append(vp1)
+                        i_list.append([round(vc2[0] - vp1[0], 2), round(vc2[1] - vp1[1], 2)])
+                        o_list.append([0, 0])
+                    continue
+                else:
+                    continue
+
+                vp0 = tr_pt(p0)
+                vc1 = tr_pt(c1)
+                vc2 = tr_pt(c2)
+                vp1 = tr_pt(p1)
+
+                if not v_list:
+                    v_list.append(vp0)
+                    i_list.append([0, 0])
+                    o_list.append([round(vc1[0] - vp0[0], 2), round(vc1[1] - vp0[1], 2)])
+                else:
+                    o_list[-1] = [round(vc1[0] - v_list[-1][0], 2), round(vc1[1] - v_list[-1][1], 2)]
+
+                v_list.append(vp1)
+                i_list.append([round(vc2[0] - vp1[0], 2), round(vc2[1] - vp1[1], 2)])
+                o_list.append([0, 0])
+
+            if is_closed and len(v_list) > 1:
+                i_list[0] = i_list[-1]
+                v_list.pop()
+                i_list.pop()
+                o_list.pop()
+
+            if len(v_list) < 2:
+                continue
+
+            group_items.append(
+                {
+                    "ty": "sh",
+                    "ks": {
+                        "a": 0,
+                        "k": {
+                            "c": is_closed,
+                            "v": v_list,
+                            "i": i_list,
+                            "o": o_list,
+                        },
+                    },
+                    "nm": "SVGPath",
+                }
+            )
+
+        if not group_items:
+            continue
+
+        if len(group_items) > 1:
+            group_items.append({"ty": "mm", "mm": 1, "nm": "MergePaths"})
+
+        if stroke_rgba is not None:
+            sw_raw = extract_attr_from_svg_dict(attr, "stroke-width")
+            try:
+                sw = float(re.sub(r"[^\d.]", "", sw_raw)) * scale if sw_raw else max(1.5, 2.0 * scale)
+            except ValueError:
+                sw = 2.0
+            group_items.append(
+                {
+                    "ty": "st",
+                    "c": {"a": 0, "k": stroke_rgba},
+                    "o": {"a": 0, "k": 100},
+                    "w": {"a": 0, "k": round(sw, 2)},
+                    "lc": 2,
+                    "lj": 2,
+                    "nm": "Stroke",
+                }
+            )
+
+        if fill_rgba is not None:
+            group_items.append(
+                {
+                    "ty": "fl",
+                    "c": {"a": 0, "k": fill_rgba},
+                    "o": {"a": 0, "k": 100},
+                    "r": 2,
+                    "nm": "Fill",
+                }
+            )
+
+        group_items.append(
+            {
+                "ty": "tr",
+                "p": {"a": 0, "k": [0, 0]},
+                "a": {"a": 0, "k": [0, 0]},
+                "s": {"a": 0, "k": [100, 100]},
+                "r": {"a": 0, "k": 0},
+                "o": {"a": 0, "k": 100},
+            }
+        )
+
+        lottie_shapes.append({"ty": "gr", "it": group_items, "nm": "SVGGroup"})
+
+    return lottie_shapes
 
 
 def smooth_mask(mask: np.ndarray, scale: int = 3, blur_ksize: int = 7) -> np.ndarray:
@@ -160,11 +392,7 @@ def extract_layers_from_image(
     num_colors: int = 10,
     dark_threshold: int = 62,
 ):
-    """
-    Разделяет изображение на:
-    1) Отдельную маску чёрных/тёмных контуров (кладётся самым верхним слоем).
-    2) Квантованные цветные слои с микронахлёстом под чёрным контуром.
-    """
+    """Разделяет растровое изображение на цветные слои и верхний чёрный контур."""
     img = pil_img.convert("RGBA")
     padding = int(canvas_size * 0.08)
     target_max = canvas_size - padding * 2
@@ -349,18 +577,10 @@ def build_animation_transform(preset: str, canvas_size: int, total_frames: int =
     }
 
 
-def generate_tgs_bytes(pil_img: Image.Image, preset: str = "pulse", num_colors: int = 10, is_emoji: bool = False) -> bytes:
-    """Генерирует сжатый .tgs (Lottie JSON + GZIP) в рамках лимита Telegram (64 КБ)."""
-    canvas_size = 100 if is_emoji else 512
+def pack_shapes_to_tgs(shapes: list, canvas_size: int, preset: str) -> bytes:
+    """Упаковывает готовые фигуры Lottie в сжатый .tgs."""
     fps = 30
     total_frames = 60
-
-    shapes = extract_layers_from_image(
-        pil_img,
-        canvas_size=canvas_size,
-        num_colors=num_colors,
-        dark_threshold=62,
-    )
 
     lottie_doc = {
         "v": "5.5.2",
@@ -391,12 +611,29 @@ def generate_tgs_bytes(pil_img: Image.Image, preset: str = "pulse", num_colors: 
     }
 
     raw_json = json.dumps(lottie_doc, separators=(",", ":")).encode("utf-8")
-    tgs_data = gzip.compress(raw_json, compresslevel=9)
+    return gzip.compress(raw_json, compresslevel=9)
 
+
+def generate_tgs_from_raster(pil_img: Image.Image, preset: str = "pulse", num_colors: int = 10, is_emoji: bool = False) -> bytes:
+    canvas_size = 100 if is_emoji else 512
+    shapes = extract_layers_from_image(
+        pil_img,
+        canvas_size=canvas_size,
+        num_colors=num_colors,
+        dark_threshold=62,
+    )
+    tgs_data = pack_shapes_to_tgs(shapes, canvas_size, preset)
     if len(tgs_data) > 63000 and num_colors > 4:
-        return generate_tgs_bytes(pil_img, preset=preset, num_colors=max(4, num_colors - 3), is_emoji=is_emoji)
-
+        return generate_tgs_from_raster(pil_img, preset=preset, num_colors=max(4, num_colors - 3), is_emoji=is_emoji)
     return tgs_data
+
+
+def generate_tgs_from_svg(svg_text: str, preset: str = "pulse", is_emoji: bool = False) -> bytes:
+    canvas_size = 100 if is_emoji else 512
+    shapes = svg_to_lottie_shapes(svg_text, canvas_size=canvas_size)
+    if not shapes:
+        raise ValueError("В SVG не найдено подходящих векторных контуров (path/rect/circle).")
+    return pack_shapes_to_tgs(shapes, canvas_size, preset)
 
 
 def build_settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
@@ -423,12 +660,15 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     get_user_config(user_id)
     text = (
-        "Отправь картинку (PNG/WebP с прозрачным фоном лучше всего), "
-        "и я превращу её в анимированный векторный стикер .tgs.\n\n"
-        "• Чёрные контуры и тёмные детали выделяются отдельным верхним слоем.\n"
-        "• Края сглаживаются кривыми Безье без пиксельной лесенки."
+        "Отправь **SVG** (прямой вектор без потери качества) или картинку (**PNG / WebP / JPG**), "
+        "и я превращу её в анимированный стикер **.tgs**.
+
+"
+        "• SVG переносится напрямую в кривые Безье Lottie.
+"
+        "• Растровые картинки автоматически векторизуются со сглаживанием."
     )
-    await update.message.reply_text(text, reply_markup=build_settings_keyboard(user_id))
+    await update.message.reply_text(text, parse_mode="Markdown", reply_markup=build_settings_keyboard(user_id))
 
 
 async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -449,30 +689,52 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     cfg = get_user_config(user_id)
 
-    status_msg = await update.message.reply_text("Векторизую и собираю .tgs...")
+    is_svg = False
+    doc = update.message.document
+
+    if doc:
+        fname = (doc.file_name or "").lower()
+        mime = (doc.mime_type or "").lower()
+        if fname.endswith(".svg") or "svg" in mime:
+            is_svg = True
+        elif not mime.startswith("image/"):
+            await update.message.reply_text("Пришли файл SVG, PNG, WebP, JPG или статичный стикер.")
+            return
+        tg_file = await doc.get_file()
+    elif update.message.photo:
+        tg_file = await update.message.photo[-1].get_file()
+    elif update.message.sticker and not update.message.sticker.is_animated:
+        tg_file = await update.message.sticker.get_file()
+    else:
+        await update.message.reply_text("Пришли изображение (SVG, PNG, WebP, JPG) или статичный стикер.")
+        return
+
+    status_msg = await update.message.reply_text(
+        "Конвертирую SVG в .tgs..." if is_svg else "Векторизую и собираю .tgs..."
+    )
 
     try:
-        if update.message.document:
-            tg_file = await update.message.document.get_file()
-        elif update.message.photo:
-            tg_file = await update.message.photo[-1].get_file()
-        elif update.message.sticker and not update.message.sticker.is_animated:
-            tg_file = await update.message.sticker.get_file()
-        else:
-            await status_msg.edit_text("Пришли изображение (PNG, WebP, JPG) или статичный стикер.")
-            return
-
         bio = io.BytesIO()
         await tg_file.download_to_memory(bio)
         bio.seek(0)
 
-        pil_img = Image.open(bio)
-        tgs_bytes = generate_tgs_bytes(
-            pil_img,
-            preset=cfg["anim"],
-            num_colors=cfg["colors"],
-            is_emoji=cfg["is_emoji"],
-        )
+        if is_svg:
+            svg_text = bio.read().decode("utf-8", errors="ignore")
+            tgs_bytes = generate_tgs_from_svg(
+                svg_text,
+                preset=cfg["anim"],
+                is_emoji=cfg["is_emoji"],
+            )
+            source_tag = "SVG (чистый вектор)"
+        else:
+            pil_img = Image.open(bio)
+            tgs_bytes = generate_tgs_from_raster(
+                pil_img,
+                preset=cfg["anim"],
+                num_colors=cfg["colors"],
+                is_emoji=cfg["is_emoji"],
+            )
+            source_tag = "Авто-векторизация"
 
         out_bio = io.BytesIO(tgs_bytes)
         out_bio.name = "sticker.tgs"
@@ -481,14 +743,14 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_document(
             document=out_bio,
             filename="sticker.tgs",
-            caption=f"Готово! Размер: {size_kb} КБ | Анимация: {ANIMATION_PRESETS[cfg['anim']]}",
+            caption=f"Готово! ({source_tag})\nРазмер: {size_kb} КБ | Анимация: {ANIMATION_PRESETS[cfg['anim']]}",
             reply_markup=build_settings_keyboard(user_id),
         )
         await status_msg.delete()
 
     except Exception as e:
         logger.exception("Ошибка при генерации TGS")
-        await status_msg.edit_text(f"Не удалось обработать картинку: {e}")
+        await status_msg.edit_text(f"Не удалось обработать файл: {e}")
 
 
 def main():
@@ -497,7 +759,7 @@ def main():
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_handler(
         MessageHandler(
-            filters.PHOTO | filters.Document.IMAGE | filters.Sticker.STATIC,
+            filters.PHOTO | filters.Document.ALL | filters.Sticker.STATIC,
             handle_image,
         )
     )

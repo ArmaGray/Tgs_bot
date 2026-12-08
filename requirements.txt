@@ -1,6 +1,5 @@
-aiogram
-aiohttp
-groq
-pillow
-vtracer
 numpy
+opencv-python-headless
+Pillow
+python-telegram-bot
+svgpathtools
