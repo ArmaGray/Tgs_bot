@@ -4,6 +4,8 @@ import re
 import json
 import gzip
 import logging
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 import numpy as np
 import cv2
 from PIL import Image
@@ -37,6 +39,24 @@ ANIMATION_PRESETS = {
 user_settings = {}
 
 
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_dummy_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    logger.info(f"Health-check HTTP сервер запущен на порту {port}")
+    server.serve_forever()
+
+
 def get_user_config(user_id: int) -> dict:
     if user_id not in user_settings:
         user_settings[user_id] = {
@@ -48,7 +68,6 @@ def get_user_config(user_id: int) -> dict:
 
 
 def parse_svg_color(color_str: str):
-    """Преобразует HEX или rgb() цвет из SVG в нормализованный [r, g, b, 1]."""
     if not color_str:
         return [0.0, 0.0, 0.0, 1]
     c = color_str.strip().lower()
@@ -79,7 +98,6 @@ def parse_svg_color(color_str: str):
 
 
 def extract_attr_from_svg_dict(attr: dict, key: str):
-    """Извлекает атрибут напрямую или из inline style='...'."""
     if key in attr and attr[key]:
         return attr[key]
     style = attr.get("style", "")
@@ -92,7 +110,6 @@ def extract_attr_from_svg_dict(attr: dict, key: str):
 
 
 def svg_to_lottie_shapes(svg_text: str, canvas_size: int = 512) -> list:
-    """Напрямую конвертирует векторные пути SVG в фигуры Lottie без растеризации."""
     paths, attributes = svgstr2paths(svg_text)
     if not paths:
         return []
@@ -151,7 +168,6 @@ def svg_to_lottie_shapes(svg_text: str, canvas_size: int = 512) -> list:
             v_list = []
             i_list = []
             o_list = []
-
             is_closed = sp.isclosed()
 
             for seg in sp:
@@ -165,13 +181,9 @@ def svg_to_lottie_shapes(svg_text: str, canvas_size: int = 512) -> list:
                     p0, p1 = seg.start, seg.end
                     c1, c2 = p0, p1
                 elif isinstance(seg, Arc):
-                    cubics = seg.as_cubic_curves()
-                    for c_seg in cubics:
+                    for c_seg in seg.as_cubic_curves():
                         cp0, cc1, cc2, cp1 = c_seg.start, c_seg.control1, c_seg.control2, c_seg.end
-                        vp0 = tr_pt(cp0)
-                        vc1 = tr_pt(cc1)
-                        vc2 = tr_pt(cc2)
-                        vp1 = tr_pt(cp1)
+                        vp0, vc1, vc2, vp1 = tr_pt(cp0), tr_pt(cc1), tr_pt(cc2), tr_pt(cp1)
                         if not v_list:
                             v_list.append(vp0)
                             i_list.append([0, 0])
@@ -185,10 +197,7 @@ def svg_to_lottie_shapes(svg_text: str, canvas_size: int = 512) -> list:
                 else:
                     continue
 
-                vp0 = tr_pt(p0)
-                vc1 = tr_pt(c1)
-                vc2 = tr_pt(c2)
-                vp1 = tr_pt(p1)
+                vp0, vc1, vc2, vp1 = tr_pt(p0), tr_pt(c1), tr_pt(c2), tr_pt(p1)
 
                 if not v_list:
                     v_list.append(vp0)
@@ -278,7 +287,6 @@ def svg_to_lottie_shapes(svg_text: str, canvas_size: int = 512) -> list:
 
 
 def smooth_mask(mask: np.ndarray, scale: int = 3, blur_ksize: int = 7) -> np.ndarray:
-    """Апскейл + размытие + пороговая бинаризация для устранения пиксельной лесенки."""
     h, w = mask.shape
     up = cv2.resize(mask, (w * scale, h * scale), interpolation=cv2.INTER_CUBIC)
     k = blur_ksize if blur_ksize % 2 == 1 else blur_ksize + 1
@@ -288,7 +296,6 @@ def smooth_mask(mask: np.ndarray, scale: int = 3, blur_ksize: int = 7) -> np.nda
 
 
 def points_to_smooth_bezier(pts: np.ndarray, smoothness: float = 0.25):
-    """Преобразует замкнутый полигон в плавные кривые Безье (v, i, o) для Lottie."""
     n = len(pts)
     if n < 3:
         return None
@@ -323,7 +330,6 @@ def mask_to_lottie_shapes(
     epsilon_factor: float = 0.0022,
     smoothness: float = 0.24,
 ) -> list:
-    """Трассирует маску в векторные фигуры Lottie с поддержкой отверстий (Even-Odd)."""
     contours, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     if not contours:
         return []
@@ -392,7 +398,6 @@ def extract_layers_from_image(
     num_colors: int = 10,
     dark_threshold: int = 62,
 ):
-    """Разделяет растровое изображение на цветные слои и верхний чёрный контур."""
     img = pil_img.convert("RGBA")
     padding = int(canvas_size * 0.08)
     target_max = canvas_size - padding * 2
@@ -499,7 +504,6 @@ def extract_layers_from_image(
 
 
 def build_animation_transform(preset: str, canvas_size: int, total_frames: int = 60) -> dict:
-    """Создаёт плавные зацикленные ключевые кадры с корректными кривыми скорости."""
     center = canvas_size / 2.0
     half = total_frames // 2
 
@@ -578,7 +582,6 @@ def build_animation_transform(preset: str, canvas_size: int, total_frames: int =
 
 
 def pack_shapes_to_tgs(shapes: list, canvas_size: int, preset: str) -> bytes:
-    """Упаковывает готовые фигуры Lottie в сжатый .tgs."""
     fps = 30
     total_frames = 60
 
@@ -660,8 +663,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     get_user_config(user_id)
     text = (
-        "Отправь *SVG* (прямой вектор без потери качества) или картинку (*PNG / WebP / JPG*), "
-        "и я превращу её в анимированный стикер *.tgs*.\n\n"
+        "Отправь **SVG** (прямой вектор без потери качества) или картинку (**PNG / WebP / JPG**), "
+        "и я превращу её в анимированный стикер **.tgs**.\n\n"
         "• SVG переносится напрямую в кривые Безье Lottie.\n"
         "• Растровые картинки автоматически векторизуются со сглаживанием."
     )
@@ -751,6 +754,7 @@ async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
+    threading.Thread(target=start_dummy_server, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CallbackQueryHandler(button_callback))
@@ -760,7 +764,7 @@ def main():
             handle_image,
         )
     )
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
