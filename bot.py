@@ -27,22 +27,16 @@ async def generate_lottie_keyframes(user_prompt: str, render_size: int) -> dict:
     scale_base = round((512 / render_size) * 100, 2)
     half_size = render_size / 2
 
-    system_prompt = (
-        "Ты — эксперт по формату анимации Lottie JSON (Telegram TGS, 60 FPS, "
-        "длительность 120 кадров, от t=0 до t=120). Сгенерируй ТОЛЬКО валидный "
-        "JSON-объект для свойства 'ks' (Transform) слоя в Lottie по пожеланию "
-        "пользователя. Правила: 1) Анимация зациклена (кадр t=0 и t=120 "
-        "совпадают). 2) Центр холста: позиция p = [256, 256, 0], якорь a = "
-        f"[{half_size}, {half_size}, 0]. 3) Базовый масштаб: [{scale_base}, "
-        f"{scale_base}] (не превышай его больше чем в 1.15 раза). 4) Ответ "
-        "СТРОГО чистый JSON без markdown с ключами: 'o' (прозрачность 0-100), "
-        "'r' (поворот), 'p' (позиция [x, y, 0]), 'a' (якорь), 's' (масштаб "
-        "[sx, sy]). Пример: {"o": {"a": 0, "k": 100}, "r": {"a": 1, "k": [{"t": "
-        "0, "s": [0]}, {"t": 60, "s": [15]}, {"t": 120, "s": [0]}]}, "p": {"a": "
-        f"0, "k": [256, 256, 0]}}, "a": {{"a": 0, "k": [{half_size}, "
-        f"{half_size}, 0]}}, "s": {{"a": 0, "k": [{scale_base}, "
-        f"{scale_base}]}}}}."
-    )
+    prompt_parts = [
+        "Ты — эксперт по формату анимации Lottie JSON (Telegram TGS, 60 FPS, длительность 120 кадров, от t=0 до t=120).",
+        "Сгенерируй ТОЛЬКО валидный JSON-объект для свойства 'ks' (Transform) слоя в Lottie по пожеланию пользователя.",
+        "Правила:",
+        "1) Анимация зациклена (кадр t=0 и t=120 должны совпадать по значениям).",
+        f"2) Центр холста: позиция p = [256, 256, 0], якорная точка a = [{half_size}, {half_size}, 0].",
+        f"3) Базовый масштаб (100%): [{scale_base}, {scale_base}]. Не превышай его больше чем в 1.15 раза.",
+        "4) Формат ответа — СТРОГО чистый JSON без markdown с ключами: 'o' (прозрачность 0-100), 'r' (поворот в градусах), 'p' (позиция [x, y, 0]), 'a' (якорь), 's' (масштаб [sx, sy])."
+    ]
+    system_prompt = " ".join(prompt_parts)
 
     chat_completion = await groq_client.chat.completions.create(
         messages=[
@@ -73,10 +67,8 @@ def remove_bg_and_prepare(image_bytes: bytes) -> Image.Image:
 
 
 async def build_tgs(canvas: Image.Image, prompt: str) -> bytes | None:
-    for render_size in [220, 180, 150, 128, 100]:
-        resized = canvas.resize(
-            (render_size, render_size), Image.Resampling.LANCZOS
-        )
+    for render_size in [220, 180, 140, 110, 90]:
+        resized = canvas.resize((render_size, render_size), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         resized.save(buf, format="WEBP", quality=75, method=6)
         b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
@@ -96,26 +88,30 @@ async def build_tgs(canvas: Image.Image, prompt: str) -> bytes | None:
             "h": 512,
             "nm": "CustomEmojiAI",
             "ddd": 0,
-            "assets": [{
-                "id": "img_0",
-                "w": render_size,
-                "h": render_size,
-                "u": "",
-                "p": f"data:image/webp;base64,{b64_img}",
-                "e": 1,
-            }],
-            "layers": [{
-                "ddd": 0,
-                "ind": 1,
-                "ty": 2,
-                "nm": "EmojiLayer",
-                "refId": "img_0",
-                "sr": 1,
-                "ks": ks_data,
-                "ip": 0,
-                "op": 120,
-                "st": 0,
-            }],
+            "assets": [
+                {
+                    "id": "img_0",
+                    "w": render_size,
+                    "h": render_size,
+                    "u": "",
+                    "p": f"data:image/webp;base64,{b64_img}",
+                    "e": 1,
+                }
+            ],
+            "layers": [
+                {
+                    "ddd": 0,
+                    "ind": 1,
+                    "ty": 2,
+                    "nm": "EmojiLayer",
+                    "refId": "img_0",
+                    "sr": 1,
+                    "ks": ks_data,
+                    "ip": 0,
+                    "op": 120,
+                    "st": 0,
+                }
+            ],
         }
 
         tgs_bytes = gzip.compress(
