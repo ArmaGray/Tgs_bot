@@ -1,24 +1,26 @@
-import asyncio
-import gzip
+import os
 import io
 import json
-import logging
+import gzip
 import math
-import os
-import re
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
-from typing import Any, Dict, List, Optional, Tuple
-
-import numpy as np
-from PIL import Image, ImageFilter
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+import base64
+import logging
+import asyncio
+from aiohttp import web
+from PIL import Image, ImageOps
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputFile,
+)
+from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
-    CallbackQueryHandler,
     CommandHandler,
-    ContextTypes,
     MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
     filters,
 )
 
@@ -28,674 +30,676 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+PORT = int(os.getenv("PORT", "10000"))
 
-CANVAS_SIZE = 512
-FPS = 60
-DURATION_FRAMES = 120
-MAX_TGS_BYTES = 63 * 1024
-ITEMS_PER_PAGE = 6
-
-EFFECTS: List[Dict[str, str]] = [
-    {"id": "bounce", "label": "🦘 Прыжок", "keywords": "прыжок jump bounce"},
-    {"id": "pulse", "label": "💓 Пульс", "keywords": "пульс pulse сердцебиение"},
-    {"id": "jelly", "label": "🍮 Желе", "keywords": "желе jelly сквош"},
-    {"id": "pendulum", "label": "🕰 Маятник", "keywords": "маятник pendulum качание"},
-    {"id": "spin", "label": "🔄 Вращение", "keywords": "вращение spin кручение"},
-    {"id": "shake", "label": "📳 Дрожь", "keywords": "дрожь shake тряска"},
-    {"id": "float", "label": "🎈 Парение", "keywords": "парение float левитация"},
-    {"id": "wave", "label": "🌊 Волна", "keywords": "волна wave"},
-    {"id": "swing", "label": "🎐 Покачивание", "keywords": "покачивание swing"},
-    {"id": "heartbeat", "label": "❤️ Сердцебиение", "keywords": "сердцебиение heartbeat"},
-    {"id": "tada", "label": "🎉 Та-дам!", "keywords": "тадам tada фанфары"},
-    {"id": "wobble", "label": "🥴 Шатание", "keywords": "шатание wobble"},
-    {"id": "zoom_in_out", "label": "🔍 Приближение", "keywords": "приближение zoom зум"},
-    {"id": "flip_h", "label": "🪞 Отражение X", "keywords": "отражение flip зеркало"},
-    {"id": "spin_step", "label": "⚙️ Рывки 90°", "keywords": "рывки step дискретно"},
-    {"id": "orbit", "label": "🪐 Орбита", "keywords": "орбита orbit круг"},
-    {"id": "figure8", "label": "♾ Восьмёрка", "keywords": "восьмерка восьмёрка figure8"},
-    {"id": "rubber", "label": "🫧 Резинка", "keywords": "резинка rubber батут"},
-    {"id": "nod", "label": "🙇 Кивок", "keywords": "кивок nod"},
-    {"id": "sway", "label": "🌿 На ветру", "keywords": "ветер sway ветерок"},
-    {"id": "vibrate", "label": "⚡ Вибрация", "keywords": "вибрация vibrate ток"},
-    {"id": "pop", "label": "💥 Всплеск", "keywords": "всплеск pop поп"},
-    {"id": "drift", "label": "☁️ Дрейф", "keywords": "дрейф drift облако"},
-    {"id": "pendulum_fast", "label": "⏱ Тик-так", "keywords": "тиктака тик так"},
-    {"id": "breathe", "label": "🧘 Дыхание", "keywords": "дыхание breathe"},
-    {"id": "glitch_shake", "label": "📺 Глитч", "keywords": "глитч glitch сбой"},
-    {"id": "spiral_pulse", "label": "🌀 Вихрь", "keywords": "вихрь spiral"},
-    {"id": "bell", "label": "🔔 Колокольчик", "keywords": "колокольчик bell звон"},
-    {"id": "hop", "label": "🐇 Подскок", "keywords": "подскок hop заяц"},
-    {"id": "tilt", "label": "📐 Наклон", "keywords": "наклон tilt"},
+EFFECTS = [
+    {"id": "bounce", "label": "🦘 Прыжок"},
+    {"id": "pulse", "label": "💓 Пульс"},
+    {"id": "jelly", "label": "🍮 Желе"},
+    {"id": "pendulum", "label": "🕰 Маятник"},
+    {"id": "spin", "label": "🔄 Вращение"},
+    {"id": "shake", "label": "📳 Дрожь"},
+    {"id": "float", "label": "🎈 Парение"},
+    {"id": "swing", "label": "🌿 Покачивание"},
+    {"id": "heartbeat", "label": "❤️ Сердцебиение"},
+    {"id": "rubber", "label": "🪢 Резинка"},
+    {"id": "wobble", "label": "〰️ Виляние"},
+    {"id": "tada", "label": "🎉 Та-дам"},
+    {"id": "flip_x", "label": "↔️ Отражение X"},
+    {"id": "flip_y", "label": "↕️ Отражение Y"},
+    {"id": "zoom_in", "label": "🔍 Наезд"},
+    {"id": "zoom_out", "label": "🔭 Отъезд"},
+    {"id": "pop", "label": "💥 Появление"},
+    {"id": "nod", "label": "🙇 Кивок"},
+    {"id": "headshake", "label": "🙅 Нет-нет"},
+    {"id": "orbit", "label": "🪐 Орбита"},
+    {"id": "wave", "label": "🌊 Волна"},
+    {"id": "spring", "label": "🌀 Пружина"},
+    {"id": "sway_fast", "label": "⚡ Быстрый кач"},
+    {"id": "blink", "label": "✨ Мерцание"},
+    {"id": "fade_pulse", "label": "🌫 Дыхание"},
+    {"id": "glitch", "label": "📺 Глитч"},
+    {"id": "dance", "label": "💃 Танец"},
+    {"id": "hop", "label": "🐇 Подскок"},
+    {"id": "tilt", "label": "📐 Наклон"},
+    {"id": "crazy", "label": "🌪 Вихрь"},
 ]
 
-EFFECT_MAP = {e["id"]: e for e in EFFECTS}
+EFFECT_BY_ID = {e["id"]: e for e in EFFECTS}
+PAGE_SIZE = 6
+TOTAL_PAGES = math.ceil(len(EFFECTS) / PAGE_SIZE)
 
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"OK")
-
-    def log_message(self, format: str, *args: Any) -> None:
-        return
-
-
-def start_health_server() -> None:
-    port = int(os.environ.get("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    thread = Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+def find_effect_by_text(text: str):
+    q = text.strip().lower()
+    if not q:
+        return None
+    for eff in EFFECTS:
+        clean_label = eff["label"].split(" ", 1)[-1].lower()
+        if q == eff["id"] or q == clean_label or q in clean_label or clean_label in q:
+            return eff
+    return None
 
 
-def build_keyboard(selected_id: str, page: int) -> InlineKeyboardMarkup:
-    total_pages = math.ceil(len(EFFECTS) / ITEMS_PER_PAGE)
-    page = max(0, min(page, total_pages - 1))
-    start = page * ITEMS_PER_PAGE
-    chunk = EFFECTS[start : start + ITEMS_PER_PAGE]
+def build_keyboard(current_effect_id: str, page: int = 0) -> InlineKeyboardMarkup:
+    page = max(0, min(page, TOTAL_PAGES - 1))
+    start = page * PAGE_SIZE
+    chunk = EFFECTS[start : start + PAGE_SIZE]
 
-    rows: List[List[InlineKeyboardButton]] = []
+    rows = []
     for i in range(0, len(chunk), 2):
         row = []
-        for item in chunk[i : i + 2]:
-            prefix = "✅ " if item["id"] == selected_id else ""
+        for eff in chunk[i : i + 2]:
+            prefix = "✅ " if eff["id"] == current_effect_id else ""
             row.append(
                 InlineKeyboardButton(
-                    text=f"{prefix}{item['label']}",
-                    callback_data=f"eff:{item['id']}:{page}",
+                    text=f"{prefix}{eff['label']}",
+                    callback_data=f"eff:{eff['id']}:{page}",
                 )
             )
         rows.append(row)
 
-    prev_page = (page - 1) % total_pages
-    next_page = (page + 1) % total_pages
+    prev_page = (page - 1) % TOTAL_PAGES
+    next_page = (page + 1) % TOTAL_PAGES
     rows.append(
         [
-            InlineKeyboardButton("◀️ Назад", callback_data=f"page:{prev_page}"),
-            InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="noop"),
-            InlineKeyboardButton("Вперёд ▶️", callback_data=f"page:{next_page}"),
+            InlineKeyboardButton("◀️ Назад", callback_data=f"page:{current_effect_id}:{prev_page}"),
+            InlineKeyboardButton(f"{page + 1}/{TOTAL_PAGES}", callback_data="noop"),
+            InlineKeyboardButton("Вперёд ▶️", callback_data=f"page:{current_effect_id}:{next_page}"),
         ]
     )
     return InlineKeyboardMarkup(rows)
 
 
-def match_effect_from_text(text: str) -> Optional[str]:
-    clean = text.strip().lower()
-    if not clean:
-        return None
-    for eff in EFFECTS:
-        if eff["id"] == clean or clean in eff["label"].lower():
-            return eff["id"]
-        for kw in eff["keywords"].split():
-            if kw in clean:
-                return eff["id"]
-    return None
+def prepare_png_data_url(image_bytes: bytes, max_size: int = 440) -> tuple[str, int, int]:
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img = ImageOps.exif_transpose(img).convert("RGBA")
+        bbox = img.getbbox()
+        if bbox:
+            img = img.crop(bbox)
+        w, h = img.size
+        scale = min(max_size / max(w, 1), max_size / max(h, 1), 1.0)
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
+        if (new_w, new_h) != (w, h):
+            img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", optimize=True)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/png;base64,{b64}", new_w, new_h
 
 
-def douglas_peucker(points: np.ndarray, epsilon: float) -> np.ndarray:
-    if len(points) < 3:
-        return points
-    start, end = points[0], points[-1]
-    line_vec = end - start
-    line_len = np.linalg.norm(line_vec)
-    if line_len < 1e-6:
-        dists = np.linalg.norm(points - start, axis=1)
-    else:
-        dists = np.abs(np.cross(line_vec, start - points)) / line_len
-    max_idx = int(np.argmax(dists))
-    if dists[max_idx] > epsilon:
-        left = douglas_peucker(points[: max_idx + 1], epsilon)
-        right = douglas_peucker(points[max_idx:], epsilon)
-        return np.vstack((left[:-1], right))
-    return np.vstack((start, end))
+def kf(t: float, s: list, e: list = None, linear: bool = False) -> dict:
+    d = {"t": round(t, 2), "s": s}
+    if e is not None:
+        d["e"] = e
+        if linear:
+            d["i"] = {"x": [1] * len(s), "y": [1] * len(s)}
+            d["o"] = {"x": [0] * len(s), "y": [0] * len(s)}
+        else:
+            d["i"] = {"x": [0.42] * len(s), "y": [1] * len(s)}
+            d["o"] = {"x": [0.58] * len(s), "y": [0] * len(s)}
+    return d
 
 
-def trace_contours_moore(mask: np.ndarray) -> List[np.ndarray]:
-    padded = np.pad(mask.astype(np.uint8), 1, mode="constant", constant_values=0)
-    visited = np.zeros_like(padded, dtype=bool)
-    contours: List[np.ndarray] = []
-
-    dirs = [(-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1)]
-    h, w = padded.shape
-
-    for y in range(1, h - 1):
-        for x in range(1, w - 1):
-            if padded[y, x] == 1 and padded[y, x - 1] == 0 and not visited[y, x]:
-                pts = []
-                cx, cy = x, y
-                back_dir = 6
-                start_pos = (cx, cy)
-                steps = 0
-                max_steps = h * w * 2
-
-                while steps < max_steps:
-                    pts.append([cx - 1, cy - 1])
-                    visited[cy, cx] = True
-                    found = False
-                    for i in range(8):
-                        d = (back_dir + 1 + i) % 8
-                        dy, dx = dirs[d]
-                        nx, ny = cx + dx, cy + dy
-                        if 0 <= ny < h and 0 <= nx < w and padded[ny, nx] == 1:
-                            back_dir = (d + 4) % 8
-                            cx, cy = nx, ny
-                            found = True
-                            break
-                    steps += 1
-                    if not found or ((cx, cy) == start_pos and len(pts) > 3):
-                        break
-
-                if len(pts) >= 4:
-                    contours.append(np.array(pts, dtype=np.float32))
-    return contours
+def build_keyframed_prop(samples: list[tuple[float, list]], linear: bool = False) -> dict:
+    kfs = []
+    for idx in range(len(samples)):
+        t, val = samples[idx]
+        if idx < len(samples) - 1:
+            next_val = samples[idx + 1][1]
+            kfs.append(kf(t, val, next_val, linear=linear))
+        else:
+            kfs.append(kf(t, val))
+    return {"a": 1, "k": kfs}
 
 
-def rgb_to_lottie_color(rgb: Tuple[int, int, int]) -> List[float]:
-    return [
-        round(rgb[0] / 255.0, 3),
-        round(rgb[1] / 255.0, 3),
-        round(rgb[2] / 255.0, 3),
-        1,
-    ]
-
-
-def extract_vector_shapes(
-    img: Image.Image, max_colors: int = 12, work_size: int = 180, epsilon: float = 1.4
-) -> List[Dict[str, Any]]:
-    rgba = img.convert("RGBA")
-    bbox = rgba.getbbox()
-    if bbox:
-        rgba = rgba.crop(bbox)
-
-    w, h = rgba.size
-    scale = work_size / max(w, h)
-    nw, nh = max(16, int(w * scale)), max(16, int(h * scale))
-    small = rgba.resize((nw, nh), Image.Resampling.LANCZOS)
-
-    arr = np.array(small)
-    alpha = arr[:, :, 3]
-    fg_mask = alpha > 90
-    if not np.any(fg_mask):
-        return []
-
-    rgb_img = Image.fromarray(arr[:, :, :3], mode="RGB")
-    quantized = rgb_img.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT)
-    q_arr = np.array(quantized)
-    palette = quantized.getpalette()
-
-    shapes: List[Dict[str, Any]] = []
-    unique_idxs, counts = np.unique(q_arr[fg_mask], return_counts=True)
-    order = np.argsort(-counts)
-
-    for idx in unique_idxs[order]:
-        if counts[np.where(unique_idxs == idx)[0][0]] < 12:
-            continue
-        color_rgb = (
-            palette[idx * 3],
-            palette[idx * 3 + 1],
-            palette[idx * 3 + 2],
-        )
-        layer_mask = (q_arr == idx) & fg_mask
-        mask_img = Image.fromarray((layer_mask * 255).astype(np.uint8)).filter(
-            ImageFilter.MedianFilter(size=3)
-        )
-        clean_mask = np.array(mask_img) > 127
-        contours = trace_contours_moore(clean_mask)
-
-        for cnt in contours:
-            if len(cnt) < 5:
-                continue
-            simp = douglas_peucker(cnt, epsilon=epsilon)
-            if len(simp) < 3:
-                continue
-
-            norm_pts = simp - np.array([nw / 2.0, nh / 2.0])
-            vertices = [[round(float(p[0]), 2), round(float(p[1]), 2)] for p in norm_pts]
-            zeros = [[0, 0] for _ in vertices]
-
-            path_item = {
-                "ty": "sh",
-                "d": 1,
-                "ks": {
-                    "a": 0,
-                    "k": {
-                        "i": zeros,
-                        "o": zeros,
-                        "v": vertices,
-                        "c": True,
-                    },
-                },
-                "nm": "Path",
-            }
-            fill_item = {
-                "ty": "fl",
-                "c": {"a": 0, "k": rgb_to_lottie_color(color_rgb)},
-                "o": {"a": 0, "k": 100},
-                "r": 1,
-                "nm": "Fill",
-            }
-            group_item = {
-                "ty": "gr",
-                "it": [
-                    path_item,
-                    fill_item,
-                    {
-                        "ty": "tr",
-                        "p": {"a": 0, "k": [0, 0]},
-                        "a": {"a": 0, "k": [0, 0]},
-                        "s": {"a": 0, "k": [100, 100]},
-                        "r": {"a": 0, "k": 0},
-                        "o": {"a": 0, "k": 100},
-                    },
-                ],
-                "nm": f"Shape_{idx}",
-            }
-            shapes.append(group_item)
-
-    return shapes
-
-
-def build_keyframes(effect_id: str, base_scale: float) -> Tuple[Any, Any, Any]:
-    steps = 24
-    pos_keys = []
-    scale_keys = []
-    rot_keys = []
-
+def generate_transform(effect_id: str, total_frames: int = 120) -> dict:
     cx, cy = 256.0, 256.0
+    pos = {"a": 0, "k": [cx, cy, 0]}
+    scale = {"a": 0, "k": [100, 100, 100]}
+    rot = {"a": 0, "k": 0}
+    opa = {"a": 0, "k": 100}
 
-    for i in range(steps + 1):
-        t = int(round(i * DURATION_FRAMES / steps))
-        phase = (i / steps) * 2.0 * math.pi
-        s1 = math.sin(phase)
-        c1 = math.cos(phase)
-        s2 = math.sin(2.0 * phase)
+    steps = 24
+    ts = [i * (total_frames / steps) for i in range(steps + 1)]
 
-        dx, dy = 0.0, 0.0
-        sx, sy = base_scale, base_scale
-        rot = 0.0
+    if effect_id == "bounce":
+        pos_s, sc_s = [], []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            dy = -abs(math.sin(p)) * 52
+            sq = math.cos(p * 2) * 8
+            pos_s.append((t, [cx, cy + dy + 16, 0]))
+            sc_s.append((t, [100 - sq, 100 + sq, 100]))
+        pos = build_keyframed_prop(pos_s)
+        scale = build_keyframed_prop(sc_s)
 
-        if effect_id == "bounce":
-            dy = -abs(s1) * 38.0 + 18.0
-            squash = 1.0 - 0.08 * math.cos(2.0 * phase)
-            sx = base_scale * (2.0 - squash)
-            sy = base_scale * squash
-        elif effect_id == "pulse":
-            factor = 1.0 + 0.11 * s1
-            sx = sy = base_scale * factor
-        elif effect_id == "jelly":
-            sx = base_scale * (1.0 + 0.14 * s1)
-            sy = base_scale * (1.0 - 0.14 * s1)
-            rot = 4.0 * s2
-        elif effect_id == "pendulum":
-            rot = 16.0 * s1
-            dx = 18.0 * s1
-        elif effect_id == "spin":
-            rot = (i / steps) * 360.0
-        elif effect_id == "shake":
-            dx = 14.0 * math.sin(6.0 * phase)
-            rot = 5.0 * math.cos(6.0 * phase)
-        elif effect_id == "float":
-            dy = 22.0 * s1
-            rot = 4.0 * c1
-        elif effect_id == "wave":
-            dx = 16.0 * s1
-            dy = 12.0 * s2
-            rot = 8.0 * c1
-        elif effect_id == "swing":
-            rot = 12.0 * s1
-            dy = 8.0 * abs(s1)
-        elif effect_id == "heartbeat":
-            beat = max(0.0, math.sin(phase)) ** 4 + 0.6 * (max(0.0, math.sin(phase - 0.8)) ** 4)
-            sx = sy = base_scale * (0.95 + 0.16 * beat)
-        elif effect_id == "tada":
-            rot = 12.0 * math.sin(4.0 * phase) * (0.5 + 0.5 * s1)
-            sx = sy = base_scale * (1.0 + 0.1 * s1)
-        elif effect_id == "wobble":
-            dx = 20.0 * s1
-            rot = -10.0 * s1
-        elif effect_id == "zoom_in_out":
-            sx = sy = base_scale * (0.88 + 0.18 * (0.5 + 0.5 * s1))
-        elif effect_id == "flip_h":
-            sx = base_scale * c1
-            sy = base_scale
-        elif effect_id == "spin_step":
-            rot = (int((i / steps) * 4) % 4) * 90.0
-        elif effect_id == "orbit":
-            dx = 22.0 * c1
-            dy = 22.0 * s1
-        elif effect_id == "figure8":
-            dx = 26.0 * s1
-            dy = 14.0 * s2
-        elif effect_id == "rubber":
-            sx = base_scale * (1.0 + 0.18 * s2)
-            sy = base_scale * (1.0 - 0.15 * s2)
-        elif effect_id == "nod":
-            dy = 16.0 * s2
-            rot = 6.0 * s2
-        elif effect_id == "sway":
-            dx = 15.0 * s1
-            rot = 9.0 * s1
-        elif effect_id == "vibrate":
-            dx = 8.0 * math.sin(8.0 * phase)
-            dy = 6.0 * math.cos(8.0 * phase)
-        elif effect_id == "pop":
-            sx = sy = base_scale * (1.0 + 0.14 * abs(s1))
-            dy = -14.0 * abs(s1)
-        elif effect_id == "drift":
-            dx = 18.0 * s1
-            dy = 14.0 * c1
-        elif effect_id == "pendulum_fast":
-            rot = 14.0 * s2
-        elif effect_id == "breathe":
-            sx = sy = base_scale * (0.96 + 0.08 * (0.5 + 0.5 * s1))
-        elif effect_id == "glitch_shake":
-            dx = 16.0 * math.sin(7.0 * phase) if i % 3 == 0 else 0.0
-            sx = base_scale * (1.08 if i % 4 == 0 else 1.0)
-        elif effect_id == "spiral_pulse":
-            rot = (i / steps) * 360.0
-            sx = sy = base_scale * (0.9 + 0.12 * s1)
-        elif effect_id == "bell":
-            rot = 18.0 * math.sin(3.0 * phase)
-        elif effect_id == "hop":
-            dy = -abs(s2) * 32.0 + 15.0
-            dx = 10.0 * s1
-        elif effect_id == "tilt":
-            rot = 15.0 * s1
+    elif effect_id == "pulse":
+        sc_s = []
+        for t in ts:
+            p = (t / total_frames) * 4 * math.pi
+            s = 100 + math.sin(p) * 12
+            sc_s.append((t, [s, s, 100]))
+        scale = build_keyframed_prop(sc_s)
 
-        pos_keys.append({"t": t, "s": [round(cx + dx, 2), round(cy + dy, 2), 0]})
-        scale_keys.append({"t": t, "s": [round(sx, 2), round(sy, 2), 100]})
-        rot_keys.append({"t": t, "s": [round(rot, 2)]})
+    elif effect_id == "jelly":
+        sc_s = []
+        for t in ts:
+            p = (t / total_frames) * 4 * math.pi
+            sx = 100 + math.sin(p) * 16
+            sy = 100 - math.sin(p) * 16
+            sc_s.append((t, [sx, sy, 100]))
+        scale = build_keyframed_prop(sc_s)
 
-    return (
-        {"a": 1, "k": pos_keys},
-        {"a": 1, "k": scale_keys},
-        {"a": 1, "k": rot_keys},
-    )
+    elif effect_id == "pendulum":
+        rot_s = []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            rot_s.append((t, [math.sin(p) * 22]))
+        rot = build_keyframed_prop(rot_s)
+
+    elif effect_id == "spin":
+        rot = build_keyframed_prop([(0, [0]), (total_frames, [360])], linear=True)
+
+    elif effect_id == "shake":
+        pos_s = []
+        for idx, t in enumerate(ts):
+            if idx == len(ts) - 1:
+                dx = 0
+            else:
+                dx = 14 if idx % 2 == 0 else -14
+            pos_s.append((t, [cx + dx, cy, 0]))
+        pos = build_keyframed_prop(pos_s, linear=True)
+
+    elif effect_id == "float":
+        pos_s = []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            pos_s.append((t, [cx + math.sin(p) * 10, cy + math.cos(p) * 22, 0]))
+        pos = build_keyframed_prop(pos_s)
+
+    elif effect_id == "swing":
+        rot_s, pos_s = [], []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            ang = math.sin(p) * 14
+            rot_s.append((t, [ang]))
+            pos_s.append((t, [cx + math.sin(p) * 18, cy, 0]))
+        rot = build_keyframed_prop(rot_s)
+        pos = build_keyframed_prop(pos_s)
+
+    elif effect_id == "heartbeat":
+        sc_s = []
+        for t in ts:
+            u = (t / total_frames) % 0.5
+            if u < 0.08:
+                s = 118
+            elif u < 0.16:
+                s = 96
+            elif u < 0.24:
+                s = 114
+            else:
+                s = 100
+            sc_s.append((t, [s, s, 100]))
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "rubber":
+        sc_s = []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            sx = 100 + math.sin(p) * 24
+            sy = 100 - math.sin(p) * 18
+            sc_s.append((t, [sx, sy, 100]))
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "wobble":
+        rot_s, pos_s = [], []
+        for t in ts:
+            p = (t / total_frames) * 4 * math.pi
+            rot_s.append((t, [math.sin(p) * 12]))
+            pos_s.append((t, [cx + math.sin(p) * 20, cy, 0]))
+        rot = build_keyframed_prop(rot_s)
+        pos = build_keyframed_prop(pos_s)
+
+    elif effect_id == "tada":
+        rot_s, sc_s = [], []
+        for t in ts:
+            p = (t / total_frames) * 4 * math.pi
+            s = 100 + abs(math.sin(p / 2)) * 15
+            r = math.sin(p * 2) * 10
+            sc_s.append((t, [s, s, 100]))
+            rot_s.append((t, [r]))
+        scale = build_keyframed_prop(sc_s)
+        rot = build_keyframed_prop(rot_s)
+
+    elif effect_id == "flip_x":
+        sc_s = []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            sx = math.cos(p) * 100
+            sc_s.append((t, [sx, 100, 100]))
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "flip_y":
+        sc_s = []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            sy = math.cos(p) * 100
+            sc_s.append((t, [100, sy, 100]))
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "zoom_in":
+        sc_s = []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            s = 92 + (1 - math.cos(p)) * 12
+            sc_s.append((t, [s, s, 100]))
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "zoom_out":
+        sc_s = []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            s = 108 - (1 - math.cos(p)) * 12
+            sc_s.append((t, [s, s, 100]))
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "pop":
+        sc_s = []
+        for t in ts:
+            u = (t / total_frames)
+            if u < 0.15:
+                s = 75 + (u / 0.15) * 38
+            elif u < 0.30:
+                s = 113 - ((u - 0.15) / 0.15) * 13
+            else:
+                s = 100
+            sc_s.append((t, [s, s, 100]))
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "nod":
+        pos_s, rot_s = [], []
+        for t in ts:
+            p = (t / total_frames) * 4 * math.pi
+            pos_s.append((t, [cx, cy + math.sin(p) * 24, 0]))
+            rot_s.append((t, [math.sin(p) * 6]))
+        pos = build_keyframed_prop(pos_s)
+        rot = build_keyframed_prop(rot_s)
+
+    elif effect_id == "headshake":
+        pos_s = []
+        for t in ts:
+            p = (t / total_frames) * 6 * math.pi
+            pos_s.append((t, [cx + math.sin(p) * 22, cy, 0]))
+        pos = build_keyframed_prop(pos_s)
+
+    elif effect_id == "orbit":
+        pos_s = []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            pos_s.append((t, [cx + math.cos(p) * 26, cy + math.sin(p) * 26, 0]))
+        pos = build_keyframed_prop(pos_s)
+
+    elif effect_id == "wave":
+        pos_s, rot_s = [], []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            pos_s.append((t, [cx + math.sin(p) * 18, cy + math.sin(p * 2) * 14, 0]))
+            rot_s.append((t, [math.cos(p) * 10]))
+        pos = build_keyframed_prop(pos_s)
+        rot = build_keyframed_prop(rot_s)
+
+    elif effect_id == "spring":
+        pos_s, sc_s = [], []
+        for t in ts:
+            p = (t / total_frames) * 4 * math.pi
+            dy = math.sin(p) * 26
+            sy = 100 - math.sin(p) * 14
+            pos_s.append((t, [cx, cy + dy, 0]))
+            sc_s.append((t, [100 + math.sin(p) * 8, sy, 100]))
+        pos = build_keyframed_prop(pos_s)
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "sway_fast":
+        rot_s = []
+        for t in ts:
+            p = (t / total_frames) * 6 * math.pi
+            rot_s.append((t, [math.sin(p) * 16]))
+        rot = build_keyframed_prop(rot_s)
+
+    elif effect_id == "blink":
+        opa_s = []
+        for t in ts:
+            p = (t / total_frames) * 4 * math.pi
+            o = 65 + (math.cos(p) + 1) * 17.5
+            opa_s.append((t, [o]))
+        opa = build_keyframed_prop(opa_s)
+
+    elif effect_id == "fade_pulse":
+        opa_s, sc_s = [], []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            o = 75 + (math.cos(p) + 1) * 12.5
+            s = 96 + (math.cos(p) + 1) * 4
+            opa_s.append((t, [o]))
+            sc_s.append((t, [s, s, 100]))
+        opa = build_keyframed_prop(opa_s)
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "glitch":
+        pos_s, sc_s = [], []
+        offsets = [(0, 0), (16, -8), (-18, 6), (10, 10), (-12, -10), (0, 0)]
+        for idx, t in enumerate(ts):
+            ox, oy = offsets[idx % len(offsets)]
+            if idx == len(ts) - 1:
+                ox, oy = 0, 0
+            pos_s.append((t, [cx + ox, cy + oy, 0]))
+            sc_s.append((t, [100 + ox * 0.5, 100 - oy * 0.5, 100]))
+        pos = build_keyframed_prop(pos_s, linear=True)
+        scale = build_keyframed_prop(sc_s, linear=True)
+
+    elif effect_id == "dance":
+        pos_s, rot_s, sc_s = [], [], []
+        for t in ts:
+            p = (t / total_frames) * 4 * math.pi
+            pos_s.append((t, [cx + math.sin(p) * 22, cy - abs(math.cos(p)) * 18, 0]))
+            rot_s.append((t, [math.sin(p) * 14]))
+            sc_s.append((t, [100 + math.cos(p * 2) * 6, 100 - math.cos(p * 2) * 6, 100]))
+        pos = build_keyframed_prop(pos_s)
+        rot = build_keyframed_prop(rot_s)
+        scale = build_keyframed_prop(sc_s)
+
+    elif effect_id == "hop":
+        pos_s = []
+        for t in ts:
+            p = (t / total_frames) * 4 * math.pi
+            dy = -abs(math.sin(p)) * 38
+            pos_s.append((t, [cx, cy + dy + 12, 0]))
+        pos = build_keyframed_prop(pos_s)
+
+    elif effect_id == "tilt":
+        rot_s = []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            rot_s.append((t, [math.sin(p) * 10]))
+        rot = build_keyframed_prop(rot_s)
+
+    elif effect_id == "crazy":
+        pos_s, rot_s, sc_s = [], [], []
+        for t in ts:
+            p = (t / total_frames) * 2 * math.pi
+            pos_s.append((t, [cx + math.cos(p * 2) * 24, cy + math.sin(p * 2) * 24, 0]))
+            rot_s.append((t, [t * 3]))
+            s = 92 + math.sin(p * 3) * 14
+            sc_s.append((t, [s, s, 100]))
+        pos = build_keyframed_prop(pos_s)
+        rot = build_keyframed_prop(rot_s)
+        scale = build_keyframed_prop(sc_s)
+
+    return {
+        "o": opa,
+        "r": rot,
+        "p": pos,
+        "a": {"a": 0, "k": [cx, cy, 0]},
+        "s": scale,
+    }
 
 
-def generate_tgs_bytes(img: Image.Image, effect_id: str) -> bytes:
-    quality_steps = [
-        (12, 180, 1.3),
-        (9, 150, 1.7),
-        (7, 130, 2.2),
-        (5, 110, 2.8),
-        (4, 96, 3.5),
-    ]
-
-    for max_colors, work_size, eps in quality_steps:
-        shapes = extract_vector_shapes(
-            img, max_colors=max_colors, work_size=work_size, epsilon=eps
-        )
-        if not shapes:
-            shapes = [
-                {
-                    "ty": "gr",
-                    "it": [
-                        {
-                            "ty": "el",
-                            "p": {"a": 0, "k": [0, 0]},
-                            "s": {"a": 0, "k": [120, 120]},
-                        },
-                        {
-                            "ty": "fl",
-                            "c": {"a": 0, "k": [0.2, 0.7, 0.9, 1]},
-                            "o": {"a": 0, "k": 100},
-                        },
-                        {
-                            "ty": "tr",
-                            "p": {"a": 0, "k": [0, 0]},
-                            "a": {"a": 0, "k": [0, 0]},
-                            "s": {"a": 0, "k": [100, 100]},
-                            "r": {"a": 0, "k": 0},
-                            "o": {"a": 0, "k": 100},
-                        },
-                    ],
-                }
-            ]
-
-        safe_canvas = 390.0 if effect_id in ("spin", "spiral_pulse", "orbit", "pendulum") else 420.0
-        base_scale = round((safe_canvas / work_size) * 100.0, 2)
-        pos_ks, scale_ks, rot_ks = build_keyframes(effect_id, base_scale)
-
-        lottie_dict = {
-            "v": "5.5.2",
-            "fr": FPS,
+def make_tgs_bytes(image_bytes: bytes, effect_id: str) -> bytes:
+    max_dim = 440
+    tgs_data = b""
+    for _ in range(4):
+        data_url, w, h = prepare_png_data_url(image_bytes, max_size=max_dim)
+        total_frames = 120
+        lottie_obj = {
+            "v": "5.7.4",
+            "fr": 60,
             "ip": 0,
-            "op": DURATION_FRAMES,
-            "w": CANVAS_SIZE,
-            "h": CANVAS_SIZE,
-            "nm": "TGS_Sticker",
+            "op": total_frames,
+            "w": 512,
+            "h": 512,
+            "nm": f"sticker_{effect_id}",
             "ddd": 0,
-            "assets": [],
+            "assets": [
+                {
+                    "id": "image_0",
+                    "w": w,
+                    "h": h,
+                    "u": "",
+                    "p": data_url,
+                    "e": 1,
+                }
+            ],
             "layers": [
                 {
                     "ddd": 0,
                     "ind": 1,
-                    "ty": 4,
+                    "ty": 2,
                     "nm": "StickerLayer",
+                    "cl": "png",
+                    "refId": "image_0",
                     "sr": 1,
-                    "ks": {
-                        "o": {"a": 0, "k": 100},
-                        "r": rot_ks,
-                        "p": pos_ks,
-                        "a": {"a": 0, "k": [0, 0, 0]},
-                        "s": scale_ks,
-                    },
+                    "ks": generate_transform(effect_id, total_frames),
                     "ao": 0,
-                    "shapes": shapes,
                     "ip": 0,
-                    "op": DURATION_FRAMES,
+                    "op": total_frames,
                     "st": 0,
                     "bm": 0,
                 }
             ],
         }
+        raw_json = json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8")
+        tgs_data = gzip.compress(raw_json, compresslevel=9)
+        if len(tgs_data) <= 63 * 1024:
+            break
+        max_dim = int(max_dim * 0.78)
+    return tgs_data
 
-        raw_json = json.dumps(lottie_dict, separators=(",", ":")).encode("utf-8")
-        gz_bytes = gzip.compress(raw_json, compresslevel=9)
-        if len(gz_bytes) <= MAX_TGS_BYTES:
-            return gz_bytes
 
-    return gz_bytes
-
-
-async def send_generated_sticker(
+async def send_animated_sticker(
     chat_id: int,
-    context: ContextTypes.DEFAULT_TYPE,
-    img: Image.Image,
+    image_bytes: bytes,
     effect_id: str,
-    page: int = 0,
-) -> None:
-    eff = EFFECT_MAP.get(effect_id, EFFECTS[0])
-    tgs_data = await asyncio.to_thread(generate_tgs_bytes, img, eff["id"])
+    page: int,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    eff = EFFECT_BY_ID.get(effect_id, EFFECTS[0])
+    tgs_bytes = await asyncio.to_thread(make_tgs_bytes, image_bytes, eff["id"])
+    size_kb = len(tgs_bytes) / 1024.0
 
-    sticker_file = io.BytesIO(tgs_data)
-    sticker_file.name = "sticker.tgs"
+    sticker_file = InputFile(io.BytesIO(tgs_bytes), filename=f"sticker_{eff['id']}.tgs")
+    await context.bot.send_sticker(
+        chat_id=chat_id,
+        sticker=sticker_file,
+    )
 
-    await context.bot.send_sticker(chat_id=chat_id, sticker=sticker_file)
-
-    size_kb = len(tgs_data) / 1024.0
-    caption = (
-        f"✨ Эффект: <b>{eff['label']}</b>
-"
-        f"📦 Размер: <b>{size_kb:.1f} КБ</b> (512×512, 60 FPS)
-"
-        f"Выбери другой эффект кнопками ниже или напиши название в чат:"
+    caption_text = "\n".join(
+        [
+            f"✨ Эффект: <b>{eff['label']}</b>",
+            f"📦 Размер файла: <b>{size_kb:.1f} КБ</b> (512×512, 60 FPS)",
+            "Выбери другой эффект кнопками или напиши название в чат:",
+        ]
     )
     await context.bot.send_message(
         chat_id=chat_id,
-        text=caption,
-        parse_mode="HTML",
+        text=caption_text,
+        parse_mode=ParseMode.HTML,
         reply_markup=build_keyboard(eff["id"], page),
     )
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message:
-        return
-    context.user_data.setdefault("effect", "bounce")
-    context.user_data.setdefault("page", 0)
-    await update.message.reply_text(
-        "👋 Отправь картинку (PNG, JPG или WEBP) — я превращу её в живой <b>TGS-стикер</b>!
-"
-        "Можешь сразу указать эффект в подписи (например: <i>прыжок</i>, <i>вращение</i>, <i>желе</i>).",
-        parse_mode="HTML",
-        reply_markup=build_keyboard(context.user_data["effect"], 0),
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "👋 Привет! Отправь мне любую картинку (<b>PNG</b>, <b>JPG</b> или <b>WEBP</b>) — "
+        "я превращу её в живой анимированный стикер <b>TGS</b> (512×512, 60 FPS).\n\n"
+        "Доступно <b>30 эффектов</b> анимации."
     )
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
-async def handle_image(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg:
         return
 
-    file_obj = None
-    if msg.photo:
-        file_obj = await msg.photo[-1].get_file()
+    if msg.sticker:
+        if msg.sticker.is_animated or msg.sticker.is_video:
+            await msg.reply_text(
+                "ℹ️ Это уже готовый анимированный стикер. Пришли обычную картинку "
+                "(PNG, JPG или WEBP), чтобы наложить эффект."
+            )
+            return
+        tg_file = await msg.sticker.get_file()
+        bio = io.BytesIO()
+        await tg_file.download_to_memory(bio)
+        image_bytes = bio.getvalue()
+    elif msg.photo:
+        photo = msg.photo[-1]
+        tg_file = await photo.get_file()
+        bio = io.BytesIO()
+        await tg_file.download_to_memory(bio)
+        image_bytes = bio.getvalue()
     elif msg.document:
-        mime = (msg.document.mime_type or "").lower()
-        fname = (msg.document.file_name or "").lower()
-        if "tgsticker" in mime or fname.endswith(".tgs"):
+        doc = msg.document
+        mime = (doc.mime_type or "").lower()
+        fname = (doc.file_name or "").lower()
+        if fname.endswith(".tgs") or "tgsticker" in mime:
             await msg.reply_text(
-                "⚠️ Это уже готовый <b>.tgs</b> стикер. Отправь обычную картинку (PNG, JPG или WEBP), чтобы я создал новый стикер.",
-                parse_mode="HTML",
+                "ℹ️ Это готовый файл <b>.tgs</b>. Чтобы сделать анимацию, пришли исходную картинку "
+                "(<b>PNG</b>, <b>JPG</b> или <b>WEBP</b>).",
+                parse_mode=ParseMode.HTML,
             )
             return
-        if not (
-            mime.startswith("image/")
-            or fname.endswith((".png", ".jpg", ".jpeg", ".webp"))
-        ):
+        if not (mime.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp"))):
             await msg.reply_text(
-                "❌ Неподдерживаемый формат. Отправьте изображение в формате <b>PNG, JPG или WEBP</b>.",
-                parse_mode="HTML",
+                "❌ Неподдерживаемый формат. Отправьте картинку в формате <b>PNG</b>, <b>JPG</b> или <b>WEBP</b>.",
+                parse_mode=ParseMode.HTML,
             )
             return
-        file_obj = await msg.document.get_file()
-
-    if not file_obj:
+        tg_file = await doc.get_file()
+        bio = io.BytesIO()
+        await tg_file.download_to_memory(bio)
+        image_bytes = bio.getvalue()
+    else:
         return
 
-    status_msg = await msg.reply_text("⏳ Собираю векторный TGS-стикер...")
-    try:
-        buf = io.BytesIO()
-        await file_obj.download_to_memory(out=buf)
-        buf.seek(0)
-        img = Image.open(buf).convert("RGBA")
+    context.user_data["last_image"] = image_bytes
+    context.user_data["last_effect"] = "bounce"
+    context.user_data["last_page"] = 0
 
-        context.user_data["last_image"] = img
-        if msg.caption:
-            matched = match_effect_from_text(msg.caption)
-            if matched:
-                context.user_data["effect"] = matched
-
-        effect_id = context.user_data.get("effect", "bounce")
-        page = context.user_data.get("page", 0)
-
-        await send_generated_sticker(msg.chat_id, context, img, effect_id, page)
-    except Exception as exc:
-        logger.exception("Ошибка при генерации стикера: %s", exc)
-        await msg.reply_text("❌ Не удалось обработать изображение. Попробуй другой файл.")
-    finally:
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
+    await send_animated_sticker(
+        chat_id=msg.chat_id,
+        image_bytes=image_bytes,
+        effect_id="bounce",
+        page=0,
+        context=context,
+    )
 
 
-async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query:
+        return
+    await query.answer()
+
+    data = query.data or ""
+    if data == "noop":
+        return
+
+    parts = data.split(":")
+    if len(parts) != 3:
+        return
+
+    action, eff_id, page_str = parts
+    page = int(page_str) if page_str.isdigit() else 0
+
+    if action == "page":
+        await query.edit_message_reply_markup(reply_markup=build_keyboard(eff_id, page))
+        context.user_data["last_page"] = page
+        return
+
+    if action == "eff":
+        image_bytes = context.user_data.get("last_image")
+        if not image_bytes:
+            await query.message.reply_text("📤 Сначала отправьте картинку, чтобы применить эффект.")
+            return
+        context.user_data["last_effect"] = eff_id
+        context.user_data["last_page"] = page
+        await send_animated_sticker(
+            chat_id=query.message.chat_id,
+            image_bytes=image_bytes,
+            effect_id=eff_id,
+            page=page,
+            context=context,
+        )
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.text:
         return
 
-    matched = match_effect_from_text(msg.text)
-    if not matched:
+    eff = find_effect_by_text(msg.text)
+    if not eff:
         await msg.reply_text(
-            "🤔 Не узнал эффект. Нажми на одну из кнопок или напиши, например: <b>прыжок</b>, <b>вращение</b>, <b>желе</b>, <b>пульс</b>.",
-            parse_mode="HTML",
-            reply_markup=build_keyboard(
-                context.user_data.get("effect", "bounce"),
-                context.user_data.get("page", 0),
-            ),
+            "Напиши название одного из 30 эффектов (например: <b>Прыжок</b>, <b>Пульс</b>, <b>Желе</b>) "
+            "или отправь картинку.",
+            parse_mode=ParseMode.HTML,
         )
         return
 
-    context.user_data["effect"] = matched
-    idx = next((i for i, e in enumerate(EFFECTS) if e["id"] == matched), 0)
-    page = idx // ITEMS_PER_PAGE
-    context.user_data["page"] = page
-
-    last_img: Optional[Image.Image] = context.user_data.get("last_image")
-    if last_img is None:
-        eff = EFFECT_MAP[matched]
-        await msg.reply_text(
-            f"✅ Выбран эффект <b>{eff['label']}</b>. Теперь отправь картинку!",
-            parse_mode="HTML",
-            reply_markup=build_keyboard(matched, page),
-        )
+    image_bytes = context.user_data.get("last_image")
+    if not image_bytes:
+        await msg.reply_text("📤 Сначала отправьте картинку, чтобы применить этот эффект.")
         return
 
-    status_msg = await msg.reply_text("⏳ Применяю эффект...")
-    try:
-        await send_generated_sticker(msg.chat_id, context, last_img, matched, page)
-    finally:
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
+    idx = next((i for i, item in enumerate(EFFECTS) if item["id"] == eff["id"]), 0)
+    page = idx // PAGE_SIZE
+    context.user_data["last_effect"] = eff["id"]
+    context.user_data["last_page"] = page
 
-
-async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    if not query or not query.data:
-        return
-    await query.answer()
-
-    data = query.data
-    if data == "noop":
-        return
-
-    if data.startswith("page:"):
-        page = int(data.split(":")[1])
-        context.user_data["page"] = page
-        effect_id = context.user_data.get("effect", "bounce")
-        await query.edit_message_reply_markup(reply_markup=build_keyboard(effect_id, page))
-        return
-
-    if data.startswith("eff:"):
-        _, effect_id, page_str = data.split(":")
-        page = int(page_str)
-        context.user_data["effect"] = effect_id
-        context.user_data["page"] = page
-
-        last_img: Optional[Image.Image] = context.user_data.get("last_image")
-        if last_img is None:
-            await query.edit_message_reply_markup(
-                reply_markup=build_keyboard(effect_id, page)
-            )
-            return
-
-        await send_generated_sticker(
-            query.message.chat_id, context, last_img, effect_id, page
-        )
-
-
-def main() -> None:
-    start_health_server()
-    application = Application.builder().token(BOT_TOKEN).build()
-
-    application.add_handler(CommandHandler("start", cmd_start))
-    application.add_handler(CallbackQueryHandler(handle_callback))
-    application.add_handler(
-        MessageHandler(filters.PHOTO | filters.Document.ALL, handle_image)
-    )
-    application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
+    await send_animated_sticker(
+        chat_id=msg.chat_id,
+        image_bytes=image_bytes,
+        effect_id=eff["id"],
+        page=page,
+        context=context,
     )
 
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+async def health_check(request):
+    return web.Response(text="OK")
+
+
+async def run_bot():
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is not set")
+
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.ALL | filters.Sticker.ALL, handle_media))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health_check)
+    web_app.router.add_get("/health", health_check)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    logger.info(f"Health server running on port {PORT}")
+
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(drop_pending_updates=True)
+    logger.info("Telegram bot polling started")
+
+    stop_event = asyncio.Event()
+    await stop_event.wait()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(run_bot())
