@@ -114,7 +114,7 @@ def remove_solid_bg(img: Image.Image) -> Image.Image:
     return rgba
 
 
-def _subpixel_marching_squares(grid: list[list[float]], level: float = 0.48) -> list[list[tuple[float, float]]]:
+def _subpixel_marching_squares(grid: list[list[float]], level: float = 0.5) -> list[list[tuple[float, float]]]:
     h = len(grid)
     w = len(grid[0]) if h > 0 else 0
     if w < 2 or h < 2:
@@ -265,6 +265,47 @@ def _simplify_closed_loop(loop: list[tuple[float, float]], eps: float) -> list[t
     return res if len(res) >= 3 else loop
 
 
+def _signed_area(pts: list[tuple[float, float]]) -> float:
+    area = 0.0
+    n = len(pts)
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        area += x1 * y2 - x2 * y1
+    return area * 0.5
+
+
+def _point_in_poly(pt: tuple[float, float], poly: list[tuple[float, float]]) -> bool:
+    x, y = pt
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if ((y1 > y) != (y2 > y)) and (x < (x2 - x1) * (y - y1) / (y2 - y1 + 1e-12) + x1):
+            inside = not inside
+    return inside
+
+
+def _orient_loops_for_holes(loops: list[list[tuple[float, float]]]) -> list[list[tuple[float, float]]]:
+    """Orients outer contours clockwise and inner holes counter-clockwise so rlottie renders holes cleanly."""
+    oriented = []
+    for i, lp in enumerate(loops):
+        sample_pt = lp[0]
+        depth = 0
+        for j, other in enumerate(loops):
+            if i == j:
+                continue
+            if abs(_signed_area(other)) > abs(_signed_area(lp)) and _point_in_poly(sample_pt, other):
+                depth += 1
+        area = _signed_area(lp)
+        if depth % 2 == 0:
+            oriented.append(lp if area > 0 else list(reversed(lp)))
+        else:
+            oriented.append(lp if area < 0 else list(reversed(lp)))
+    return oriented
+
+
 def _points_to_bezier_shape(
     pts: list[tuple[float, float]],
     scale_x: float,
@@ -306,7 +347,7 @@ def _points_to_bezier_shape(
         cos_angle = max(-1.0, min(1.0, cos_angle))
         angle_deg = math.degrees(math.acos(cos_angle))
 
-        if angle_deg < 128.0:
+        if angle_deg < 138.0:
             in_tangents.append([0.0, 0.0])
             out_tangents.append([0.0, 0.0])
         else:
@@ -318,8 +359,8 @@ def _points_to_bezier_shape(
                 out_tangents.append([0.0, 0.0])
             else:
                 ux, uy = tx / tlen, ty / tlen
-                h_in = min(len1 * 0.28, 12.0)
-                h_out = min(len2 * 0.28, 12.0)
+                h_in = min(len1 * 0.25, 10.0)
+                h_out = min(len2 * 0.25, 10.0)
                 in_tangents.append([round(-ux * h_in, 2), round(-uy * h_in, 2)])
                 out_tangents.append([round(ux * h_out, 2), round(uy * h_out, 2)])
 
@@ -346,19 +387,22 @@ def trace_contours_to_shapes(
     if bbox:
         img = img.crop(bbox)
 
-    pad = 2
+    pad = 4
     inner_size = grid_size - pad * 2
     scale_in = inner_size / max(img.width, img.height)
     nw = max(2, int(round(img.width * scale_in)))
     nh = max(2, int(round(img.height * scale_in)))
 
-    resized = img.resize((nw, nh), Image.Resampling.LANCZOS)
+    ss_w, ss_h = nw * 2, nh * 2
+    resized_ss = img.resize((ss_w, ss_h), Image.Resampling.LANCZOS)
+    resized = resized_ss.resize((nw, nh), Image.Resampling.LANCZOS)
+
     work = Image.new("RGBA", (grid_size, grid_size), (0, 0, 0, 0))
     px_off = (grid_size - nw) // 2
     py_off = (grid_size - nh) // 2
     work.paste(resized, (px_off, py_off))
 
-    alpha_img = work.getchannel("A").filter(ImageFilter.GaussianBlur(radius=0.65))
+    alpha_img = work.getchannel("A").filter(ImageFilter.GaussianBlur(radius=0.35))
     a_px = alpha_img.load()
 
     rgb_img = work.convert("RGB")
@@ -369,7 +413,7 @@ def trace_contours_to_shapes(
     color_counts: dict[int, int] = {}
     for y in range(grid_size):
         for x in range(grid_size):
-            if a_px[x, y] >= 110:
+            if a_px[x, y] >= 120:
                 c = q_px[x, y]
                 color_counts[c] = color_counts.get(c, 0) + 1
 
@@ -388,24 +432,33 @@ def trace_contours_to_shapes(
         [a_px[x, y] / 255.0 for x in range(grid_size)]
         for y in range(grid_size)
     ]
-    base_loops = _subpixel_marching_squares(alpha_grid, level=0.46)
-    base_items = []
-    for lp in base_loops:
+    raw_base_loops = _subpixel_marching_squares(alpha_grid, level=0.50)
+    simp_base_loops = []
+    for lp in raw_base_loops:
         simp = _simplify_closed_loop(lp, rdp_eps)
-        if len(simp) >= 3:
-            base_items.append(
-                _points_to_bezier_shape(simp, scale_out, scale_out, offset_canvas, offset_canvas)
-            )
+        if len(simp) >= 3 and abs(_signed_area(simp)) >= 0.35:
+            simp_base_loops.append(simp)
+
+    oriented_base = _orient_loops_for_holes(simp_base_loops)
+    base_items = [
+        _points_to_bezier_shape(lp, scale_out, scale_out, offset_canvas, offset_canvas)
+        for lp in oriented_base
+    ]
 
     if base_items:
         r = palette[dom_idx * 3] / 255.0
         g = palette[dom_idx * 3 + 1] / 255.0
         b = palette[dom_idx * 3 + 2] / 255.0
         base_items.append({
+            "ty": "mm",
+            "mm": 1,
+            "nm": "MergePaths",
+        })
+        base_items.append({
             "ty": "fl",
             "c": {"a": 0, "k": [round(r, 3), round(g, 3), round(b, 3), 1]},
             "o": {"a": 0, "k": 100},
-            "r": 1,
+            "r": 2,
             "nm": "Fill",
         })
         base_items.append({
@@ -426,44 +479,54 @@ def trace_contours_to_shapes(
             "ix": 1,
         })
 
+    total_solid = sum(color_counts.values())
     for idx, (c_idx, count) in enumerate(sorted_colors[1:], start=2):
-        if count < 4:
+        if count < max(8, int(total_solid * 0.015)):
             continue
         mask_img = Image.new("L", (grid_size, grid_size), 0)
         m_px = mask_img.load()
         for y in range(grid_size):
             for x in range(grid_size):
-                if a_px[x, y] >= 110 and q_px[x, y] == c_idx:
+                if a_px[x, y] >= 120 and q_px[x, y] == c_idx:
                     m_px[x, y] = 255
 
-        smooth_mask = mask_img.filter(ImageFilter.GaussianBlur(radius=0.55))
+        smooth_mask = mask_img.filter(ImageFilter.GaussianBlur(radius=0.35))
         sm_px = smooth_mask.load()
         c_grid = [
             [sm_px[x, y] / 255.0 for x in range(grid_size)]
             for y in range(grid_size)
         ]
 
-        c_loops = _subpixel_marching_squares(c_grid, level=0.44)
-        c_items = []
-        for lp in c_loops:
-            simp = _simplify_closed_loop(lp, rdp_eps * 1.15)
-            if len(simp) >= 3:
-                c_items.append(
-                    _points_to_bezier_shape(simp, scale_out, scale_out, offset_canvas, offset_canvas)
-                )
+        raw_c_loops = _subpixel_marching_squares(c_grid, level=0.50)
+        simp_c_loops = []
+        for lp in raw_c_loops:
+            simp = _simplify_closed_loop(lp, rdp_eps * 1.1)
+            if len(simp) >= 3 and abs(_signed_area(simp)) >= 0.45:
+                simp_c_loops.append(simp)
 
-        if not c_items:
+        if not simp_c_loops:
             continue
+
+        oriented_c = _orient_loops_for_holes(simp_c_loops)
+        c_items = [
+            _points_to_bezier_shape(lp, scale_out, scale_out, offset_canvas, offset_canvas)
+            for lp in oriented_c
+        ]
 
         r = palette[c_idx * 3] / 255.0
         g = palette[c_idx * 3 + 1] / 255.0
         b = palette[c_idx * 3 + 2] / 255.0
 
         c_items.append({
+            "ty": "mm",
+            "mm": 1,
+            "nm": "MergePaths",
+        })
+        c_items.append({
             "ty": "fl",
             "c": {"a": 0, "k": [round(r, 3), round(g, 3), round(b, 3), 1]},
             "o": {"a": 0, "k": 100},
-            "r": 1,
+            "r": 2,
             "nm": "Fill",
         })
         c_items.append({
@@ -753,11 +816,11 @@ def build_valid_tgs_bytes(
     canvas_target = 440 if wide_motion else 492
 
     configs = [
-        (160, 12, 0.45),
-        (140, 10, 0.55),
-        (120, 8, 0.65),
-        (100, 6, 0.80),
-        (84, 5, 0.95),
+        (220, 10, 0.42),
+        (190, 8, 0.50),
+        (160, 8, 0.60),
+        (135, 6, 0.72),
+        (110, 5, 0.85),
     ]
 
     last_tgs = b""
