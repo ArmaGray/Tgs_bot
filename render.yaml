@@ -9,6 +9,6 @@ services:
       - key: PYTHON_VERSION
         value: 3.11.9
       - key: BOT_TOKEN
-      sync: false
+        sync: false
       - key: GROQ_API_KEY
         sync: false
