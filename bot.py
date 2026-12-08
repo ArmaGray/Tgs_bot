@@ -114,194 +114,214 @@ def remove_solid_bg(img: Image.Image) -> Image.Image:
     return rgba
 
 
+def _subpixel_marching_squares(grid: list[list[float]], level: float = 0.48) -> list[list[tuple[float, float]]]:
+    h = len(grid)
+    w = len(grid[0]) if h > 0 else 0
+    if w < 2 or h < 2:
+        return []
+
+    def interp(v1: float, v2: float) -> float:
+        dv = v2 - v1
+        if abs(dv) < 1e-6:
+            return 0.5
+        t = (level - v1) / dv
+        return max(0.0, min(1.0, t))
+
+    segments = []
+    for y in range(h - 1):
+        row0 = grid[y]
+        row1 = grid[y + 1]
+        for x in range(w - 1):
+            tl = row0[x]
+            tr = row0[x + 1]
+            br = row1[x + 1]
+            bl = row1[x]
+
+            idx = 0
+            if tl >= level:
+                idx |= 1
+            if tr >= level:
+                idx |= 2
+            if br >= level:
+                idx |= 4
+            if bl >= level:
+                idx |= 8
+
+            if idx == 0 or idx == 15:
+                continue
+
+            def edge_pt(edge: int) -> tuple[float, float]:
+                if edge == 0:
+                    return (round(x + interp(tl, tr), 3), float(y))
+                if edge == 1:
+                    return (float(x + 1), round(y + interp(tr, br), 3))
+                if edge == 2:
+                    return (round(x + interp(bl, br), 3), float(y + 1))
+                return (float(x), round(y + interp(tl, bl), 3))
+
+            if idx in (1, 14):
+                segments.append((edge_pt(3), edge_pt(0)))
+            elif idx in (2, 13):
+                segments.append((edge_pt(0), edge_pt(1)))
+            elif idx in (3, 12):
+                segments.append((edge_pt(3), edge_pt(1)))
+            elif idx in (4, 11):
+                segments.append((edge_pt(1), edge_pt(2)))
+            elif idx == 5:
+                segments.append((edge_pt(3), edge_pt(0)))
+                segments.append((edge_pt(1), edge_pt(2)))
+            elif idx in (6, 9):
+                segments.append((edge_pt(0), edge_pt(2)))
+            elif idx in (7, 8):
+                segments.append((edge_pt(3), edge_pt(2)))
+            elif idx == 10:
+                segments.append((edge_pt(0), edge_pt(1)))
+                segments.append((edge_pt(3), edge_pt(2)))
+
+    if not segments:
+        return []
+
+    adj: dict[tuple[float, float], list[tuple[float, float]]] = {}
+    for p1, p2 in segments:
+        if p1 == p2:
+            continue
+        adj.setdefault(p1, []).append(p2)
+        adj.setdefault(p2, []).append(p1)
+
+    visited_edges = set()
+    loops = []
+
+    for start_pt in adj:
+        for nxt in adj[start_pt]:
+            edge_key = (start_pt, nxt) if start_pt < nxt else (nxt, start_pt)
+            if edge_key in visited_edges:
+                continue
+            loop = [start_pt]
+            curr = nxt
+            prev = start_pt
+            visited_edges.add(edge_key)
+
+            while curr != start_pt:
+                loop.append(curr)
+                neighbors = adj.get(curr, [])
+                next_pt = None
+                for cand in neighbors:
+                    if cand == prev:
+                        continue
+                    ek = (curr, cand) if curr < cand else (cand, curr)
+                    if ek not in visited_edges:
+                        next_pt = cand
+                        visited_edges.add(ek)
+                        break
+                if next_pt is None:
+                    break
+                prev, curr = curr, next_pt
+
+            if len(loop) >= 4:
+                loops.append(loop)
+
+    return loops
+
+
 def _rdp(points: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
-    if len(points) < 4:
+    if len(points) < 3:
         return points
-    dmax = 0.0
-    idx = 0
-    x1, y1 = points[0]
-    x2, y2 = points[-1]
-    dx = x2 - x1
-    dy = y2 - y1
-    norm = math.hypot(dx, dy)
+    start = points[0]
+    end = points[-1]
+    dx = end[0] - start[0]
+    dy = end[1] - start[1]
+    line_len = math.hypot(dx, dy)
+
+    max_dist = -1.0
+    max_idx = 0
     for i in range(1, len(points) - 1):
         px, py = points[i]
-        if norm == 0:
-            d = math.hypot(px - x1, py - y1)
+        if line_len < 1e-6:
+            dist = math.hypot(px - start[0], py - start[1])
         else:
-            d = abs(dy * px - dx * py + x2 * y1 - y2 * x1) / norm
-        if d > dmax:
-            dmax = d
-            idx = i
-    if dmax > eps:
-        left = _rdp(points[: idx + 1], eps)
-        right = _rdp(points[idx:], eps)
+            dist = abs(dy * px - dx * py + end[0] * start[1] - end[1] * start[0]) / line_len
+        if dist > max_dist:
+            max_dist = dist
+            max_idx = i
+
+    if max_dist > eps:
+        left = _rdp(points[: max_idx + 1], eps)
+        right = _rdp(points[max_idx:], eps)
         return left[:-1] + right
-    return [points[0], points[-1]]
+    return [start, end]
 
 
-def _extract_subpixel_contours(
-    mask_img: Image.Image, level: float, scale: float, ox: float, oy: float, rdp_eps: float
-) -> list[list[tuple[float, float]]]:
-    w, h = mask_img.size
-    pw = w + 2
-    ph = h + 2
-    padded = Image.new("L", (pw, ph), 0)
-    padded.paste(mask_img, (1, 1))
-    px = padded.load()
-
-    vals = [[px[x, y] / 255.0 for x in range(pw)] for y in range(ph)]
-
-    adj: dict[int, list[int]] = {}
-    edge_pos: dict[int, tuple[float, float]] = {}
-
-    def get_h_edge(x: int, y: int) -> int:
-        eid = 2 * (y * pw + x)
-        if eid not in edge_pos:
-            v0 = vals[y][x]
-            v1 = vals[y][x + 1]
-            t = (level - v0) / (v1 - v0) if abs(v1 - v0) > 1e-6 else 0.5
-            t = max(0.05, min(0.95, t))
-            edge_pos[eid] = (x + t - 1.0, y - 1.0)
-        return eid
-
-    def get_v_edge(x: int, y: int) -> int:
-        eid = 2 * (y * pw + x) + 1
-        if eid not in edge_pos:
-            v0 = vals[y][x]
-            v1 = vals[y + 1][x]
-            t = (level - v0) / (v1 - v0) if abs(v1 - v0) > 1e-6 else 0.5
-            t = max(0.05, min(0.95, t))
-            edge_pos[eid] = (x - 1.0, y + t - 1.0)
-        return eid
-
-    def add_seg(e1: int, e2: int):
-        if e1 == e2:
-            return
-        adj.setdefault(e1, []).append(e2)
-        adj.setdefault(e2, []).append(e1)
-
-    for y in range(ph - 1):
-        row0 = vals[y]
-        row1 = vals[y + 1]
-        for x in range(pw - 1):
-            c0 = 1 if row0[x] >= level else 0
-            c1 = 2 if row0[x + 1] >= level else 0
-            c2 = 4 if row1[x + 1] >= level else 0
-            c3 = 8 if row1[x] >= level else 0
-            code = c0 | c1 | c2 | c3
-            if code == 0 or code == 15:
-                continue
-            if code in (1, 14):
-                add_seg(get_v_edge(x, y), get_h_edge(x, y))
-            elif code in (2, 13):
-                add_seg(get_h_edge(x, y), get_v_edge(x + 1, y))
-            elif code in (4, 11):
-                add_seg(get_v_edge(x + 1, y), get_h_edge(x, y + 1))
-            elif code in (8, 7):
-                add_seg(get_h_edge(x, y + 1), get_v_edge(x, y))
-            elif code in (3, 12):
-                add_seg(get_v_edge(x, y), get_v_edge(x + 1, y))
-            elif code in (6, 9):
-                add_seg(get_h_edge(x, y), get_h_edge(x, y + 1))
-            elif code == 5:
-                center = 0.25 * (row0[x] + row0[x + 1] + row1[x + 1] + row1[x])
-                if center >= level:
-                    add_seg(get_v_edge(x, y), get_h_edge(x, y + 1))
-                    add_seg(get_h_edge(x, y), get_v_edge(x + 1, y))
-                else:
-                    add_seg(get_v_edge(x, y), get_h_edge(x, y))
-                    add_seg(get_v_edge(x + 1, y), get_h_edge(x, y + 1))
-            elif code == 10:
-                center = 0.25 * (row0[x] + row0[x + 1] + row1[x + 1] + row1[x])
-                if center >= level:
-                    add_seg(get_v_edge(x, y), get_h_edge(x, y))
-                    add_seg(get_v_edge(x + 1, y), get_h_edge(x, y + 1))
-                else:
-                    add_seg(get_v_edge(x, y), get_h_edge(x, y + 1))
-                    add_seg(get_h_edge(x, y), get_v_edge(x + 1, y))
-
-    visited_edges: set[int] = set()
-    contours: list[list[tuple[float, float]]] = []
-
-    for start_edge in list(adj.keys()):
-        if start_edge in visited_edges:
-            continue
-        loop_ids = []
-        curr = start_edge
-        prev = None
-        while curr is not None and curr not in visited_edges:
-            visited_edges.add(curr)
-            loop_ids.append(curr)
-            nbrs = adj.get(curr, [])
-            nxt = None
-            for nb in nbrs:
-                if nb != prev and nb not in visited_edges:
-                    nxt = nb
-                    break
-            prev = curr
-            curr = nxt
-
-        if len(loop_ids) < 6:
-            continue
-
-        pts = [
-            (ox + edge_pos[eid][0] * scale, oy + edge_pos[eid][1] * scale)
-            for eid in loop_ids
-        ]
-        simplified = _rdp(pts + [pts[0]], rdp_eps)[:-1]
-        if len(simplified) >= 3:
-            contours.append(simplified)
-
-    return contours
+def _simplify_closed_loop(loop: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    if len(loop) < 5:
+        return loop
+    n = len(loop)
+    idx1 = 0
+    idx2 = n // 2
+    part1 = loop[idx1 : idx2 + 1]
+    part2 = loop[idx2:] + [loop[idx1]]
+    s1 = _rdp(part1, eps)
+    s2 = _rdp(part2, eps)
+    res = s1[:-1] + s2[:-1]
+    return res if len(res) >= 3 else loop
 
 
-def _points_to_bezier_shape(pts: list[tuple[float, float]], idx: int) -> dict:
+def _points_to_bezier_shape(
+    pts: list[tuple[float, float]],
+    scale_x: float,
+    scale_y: float,
+    ox: float,
+    oy: float,
+) -> dict:
     n = len(pts)
-    v = []
-    in_t = []
-    out_t = []
+    vertices = []
+    in_tangents = []
+    out_tangents = []
 
-    for k in range(n):
-        p_prev = pts[(k - 1) % n]
-        p_curr = pts[k]
-        p_next = pts[(k + 1) % n]
+    scaled = [
+        (round(ox + x * scale_x, 2), round(oy + y * scale_y, 2))
+        for x, y in pts
+    ]
 
-        v.append([round(p_curr[0], 2), round(p_curr[1], 2)])
+    for i in range(n):
+        p_prev = scaled[(i - 1) % n]
+        p_curr = scaled[i]
+        p_next = scaled[(i + 1) % n]
 
         v1x = p_prev[0] - p_curr[0]
         v1y = p_prev[1] - p_curr[1]
         v2x = p_next[0] - p_curr[0]
         v2y = p_next[1] - p_curr[1]
 
-        d1 = math.hypot(v1x, v1y)
-        d2 = math.hypot(v2x, v2y)
+        len1 = math.hypot(v1x, v1y)
+        len2 = math.hypot(v2x, v2y)
 
-        if d1 < 1e-4 or d2 < 1e-4:
-            in_t.append([0.0, 0.0])
-            out_t.append([0.0, 0.0])
+        vertices.append([p_curr[0], p_curr[1]])
+
+        if len1 < 1e-4 or len2 < 1e-4:
+            in_tangents.append([0.0, 0.0])
+            out_tangents.append([0.0, 0.0])
             continue
 
-        cos_ang = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (d1 * d2)))
-        angle_deg = math.degrees(math.acos(cos_ang))
+        cos_angle = (v1x * v2x + v1y * v2y) / (len1 * len2)
+        cos_angle = max(-1.0, min(1.0, cos_angle))
+        angle_deg = math.degrees(math.acos(cos_angle))
 
-        if angle_deg < 122.0:
-            in_t.append([0.0, 0.0])
-            out_t.append([0.0, 0.0])
+        if angle_deg < 128.0:
+            in_tangents.append([0.0, 0.0])
+            out_tangents.append([0.0, 0.0])
         else:
             tx = p_next[0] - p_prev[0]
             ty = p_next[1] - p_prev[1]
             tlen = math.hypot(tx, ty)
             if tlen < 1e-4:
-                in_t.append([0.0, 0.0])
-                out_t.append([0.0, 0.0])
+                in_tangents.append([0.0, 0.0])
+                out_tangents.append([0.0, 0.0])
             else:
-                ux = tx / tlen
-                uy = ty / tlen
-                handle_in = min(d1 * 0.28, 12.0)
-                handle_out = min(d2 * 0.28, 12.0)
-                in_t.append([round(-ux * handle_in, 2), round(-uy * handle_in, 2)])
-                out_t.append([round(ux * handle_out, 2), round(uy * handle_out, 2)])
+                ux, uy = tx / tlen, ty / tlen
+                h_in = min(len1 * 0.28, 12.0)
+                h_out = min(len2 * 0.28, 12.0)
+                in_tangents.append([round(-ux * h_in, 2), round(-uy * h_in, 2)])
+                out_tangents.append([round(ux * h_out, 2), round(uy * h_out, 2)])
 
     return {
         "ty": "sh",
@@ -309,78 +329,86 @@ def _points_to_bezier_shape(pts: list[tuple[float, float]], idx: int) -> dict:
         "ks": {
             "a": 0,
             "k": {
-                "i": in_t,
-                "o": out_t,
-                "v": v,
+                "i": in_tangents,
+                "o": out_tangents,
+                "v": vertices,
                 "c": True,
             },
         },
-        "nm": f"Path_{idx}",
+        "nm": "Path",
     }
 
 
 def trace_contours_to_shapes(
-    img: Image.Image, grid_size: int, max_colors: int, canvas_target: int
+    img: Image.Image, grid_size: int, max_colors: int, canvas_target: int, rdp_eps: float
 ) -> list:
     bbox = img.getbbox()
     if bbox:
         img = img.crop(bbox)
 
-    work = Image.new("RGBA", (grid_size, grid_size), (0, 0, 0, 0))
-    scale_in = (grid_size * 0.94) / max(img.width, img.height)
-    nw = max(4, int(round(img.width * scale_in)))
-    nh = max(4, int(round(img.height * scale_in)))
+    pad = 2
+    inner_size = grid_size - pad * 2
+    scale_in = inner_size / max(img.width, img.height)
+    nw = max(2, int(round(img.width * scale_in)))
+    nh = max(2, int(round(img.height * scale_in)))
+
     resized = img.resize((nw, nh), Image.Resampling.LANCZOS)
-    ox_in = (grid_size - nw) // 2
-    oy_in = (grid_size - nh) // 2
-    work.paste(resized, (ox_in, oy_in))
+    work = Image.new("RGBA", (grid_size, grid_size), (0, 0, 0, 0))
+    px_off = (grid_size - nw) // 2
+    py_off = (grid_size - nh) // 2
+    work.paste(resized, (px_off, py_off))
 
-    alpha_raw = work.getchannel("A")
-    alpha_smooth = alpha_raw.filter(ImageFilter.GaussianBlur(radius=1.0))
+    alpha_img = work.getchannel("A").filter(ImageFilter.GaussianBlur(radius=0.65))
+    a_px = alpha_img.load()
 
-    rgb_quant = work.convert("RGB").quantize(
-        colors=max_colors, method=Image.Quantize.MEDIANCUT
-    )
-    palette = rgb_quant.getpalette()
-    q_px = rgb_quant.load()
-    a_px = alpha_raw.load()
+    rgb_img = work.convert("RGB")
+    quant = rgb_img.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT)
+    palette = quant.getpalette()
+    q_px = quant.load()
 
-    counts: dict[int, int] = {}
+    color_counts: dict[int, int] = {}
     for y in range(grid_size):
         for x in range(grid_size):
-            if a_px[x, y] >= 96:
+            if a_px[x, y] >= 110:
                 c = q_px[x, y]
-                counts[c] = counts.get(c, 0) + 1
+                color_counts[c] = color_counts.get(c, 0) + 1
 
-    if not counts:
+    if not color_counts:
         return []
 
-    sorted_colors = sorted(counts.keys(), key=lambda c: counts[c], reverse=True)
-    scale = canvas_target / float(grid_size)
+    sorted_colors = sorted(color_counts.items(), key=lambda item: item[1], reverse=True)
+
+    scale_out = canvas_target / grid_size
     offset_canvas = (512.0 - canvas_target) / 2.0
-    rdp_eps = max(0.85, scale * 0.42)
 
     shapes = []
 
-    dom_c = sorted_colors[0]
-    base_contours = _extract_subpixel_contours(
-        alpha_smooth, 0.45, scale, offset_canvas, rdp_eps
-    )
-    if base_contours:
-        r = palette[dom_c * 3] / 255.0
-        g = palette[dom_c * 3 + 1] / 255.0
-        b = palette[dom_c * 3 + 2] / 255.0
-        group_items = [
-            _points_to_bezier_shape(cnt, i) for i, cnt in enumerate(base_contours)
-        ]
-        group_items.append({
+    dom_idx = sorted_colors[0][0]
+    alpha_grid = [
+        [a_px[x, y] / 255.0 for x in range(grid_size)]
+        for y in range(grid_size)
+    ]
+    base_loops = _subpixel_marching_squares(alpha_grid, level=0.46)
+    base_items = []
+    for lp in base_loops:
+        simp = _simplify_closed_loop(lp, rdp_eps)
+        if len(simp) >= 3:
+            base_items.append(
+                _points_to_bezier_shape(simp, scale_out, scale_out, offset_canvas, offset_canvas)
+            )
+
+    if base_items:
+        r = palette[dom_idx * 3] / 255.0
+        g = palette[dom_idx * 3 + 1] / 255.0
+        b = palette[dom_idx * 3 + 2] / 255.0
+        base_items.append({
             "ty": "fl",
             "c": {"a": 0, "k": [round(r, 3), round(g, 3), round(b, 3), 1]},
             "o": {"a": 0, "k": 100},
             "r": 1,
             "nm": "Fill",
         })
-        group_items.append({
+        base_items.append({
             "ty": "tr",
             "p": {"a": 0, "k": [0, 0]},
             "a": {"a": 0, "k": [0, 0]},
@@ -391,46 +419,54 @@ def trace_contours_to_shapes(
         })
         shapes.append({
             "ty": "gr",
-            "it": group_items,
-            "nm": "BaseLayer",
-            "np": len(group_items),
+            "it": base_items,
+            "nm": "BaseSilhouette",
+            "np": len(base_items),
             "cix": 2,
-            "bm": 0,
             "ix": 1,
         })
 
-    for idx, c_idx in enumerate(sorted_colors[1:], start=2):
-        if counts[c_idx] < 6:
+    for idx, (c_idx, count) in enumerate(sorted_colors[1:], start=2):
+        if count < 4:
             continue
-        cmask = Image.new("L", (grid_size, grid_size), 0)
-        cm_px = cmask.load()
+        mask_img = Image.new("L", (grid_size, grid_size), 0)
+        m_px = mask_img.load()
         for y in range(grid_size):
             for x in range(grid_size):
-                if a_px[x, y] >= 96 and q_px[x, y] == c_idx:
-                    cm_px[x, y] = 255
+                if a_px[x, y] >= 110 and q_px[x, y] == c_idx:
+                    m_px[x, y] = 255
 
-        cmask_smooth = cmask.filter(ImageFilter.GaussianBlur(radius=0.85))
-        c_contours = _extract_subpixel_contours(
-            cmask_smooth, 0.46, scale, offset_canvas, rdp_eps * 1.15
-        )
-        if not c_contours:
+        smooth_mask = mask_img.filter(ImageFilter.GaussianBlur(radius=0.55))
+        sm_px = smooth_mask.load()
+        c_grid = [
+            [sm_px[x, y] / 255.0 for x in range(grid_size)]
+            for y in range(grid_size)
+        ]
+
+        c_loops = _subpixel_marching_squares(c_grid, level=0.44)
+        c_items = []
+        for lp in c_loops:
+            simp = _simplify_closed_loop(lp, rdp_eps * 1.15)
+            if len(simp) >= 3:
+                c_items.append(
+                    _points_to_bezier_shape(simp, scale_out, scale_out, offset_canvas, offset_canvas)
+                )
+
+        if not c_items:
             continue
 
         r = palette[c_idx * 3] / 255.0
         g = palette[c_idx * 3 + 1] / 255.0
         b = palette[c_idx * 3 + 2] / 255.0
 
-        group_items = [
-            _points_to_bezier_shape(cnt, i) for i, cnt in enumerate(c_contours)
-        ]
-        group_items.append({
+        c_items.append({
             "ty": "fl",
             "c": {"a": 0, "k": [round(r, 3), round(g, 3), round(b, 3), 1]},
             "o": {"a": 0, "k": 100},
             "r": 1,
             "nm": "Fill",
         })
-        group_items.append({
+        c_items.append({
             "ty": "tr",
             "p": {"a": 0, "k": [0, 0]},
             "a": {"a": 0, "k": [0, 0]},
@@ -441,87 +477,77 @@ def trace_contours_to_shapes(
         })
         shapes.append({
             "ty": "gr",
-            "it": group_items,
-            "nm": f"DetailLayer_{idx}",
-            "np": len(group_items),
+            "it": c_items,
+            "nm": f"ColorLayer_{idx}",
+            "np": len(c_items),
             "cix": 2,
-            "bm": 0,
             "ix": idx,
         })
 
     return shapes
 
 
-def make_tgs_keyframes(frames: list[tuple[int, list[float]]]) -> dict:
-    """Builds strict Telegram TGS compliant keyframes with explicit i, o, e tangents."""
-    if len(frames) <= 1:
-        return {"a": 0, "k": frames[0][1] if frames else [0]}
-
-    k_list = []
+def make_tgs_keyframes(frames: list[tuple[int, list]], ease: bool = True) -> dict:
+    """Builds strict Telegram TGS keyframes with mandatory 'i', 'o', and 'e' fields."""
+    kfs = []
     for idx in range(len(frames) - 1):
         t_curr, s_curr = frames[idx]
-        t_next, s_next = frames[idx + 1]
+        _, s_next = frames[idx + 1]
         dim = len(s_curr)
-        k_list.append({
-            "t": int(t_curr),
-            "s": [round(float(x), 3) for x in s_curr],
-            "e": [round(float(x), 3) for x in s_next],
-            "i": {"x": [0.42] * dim, "y": [1.0] * dim},
-            "o": {"x": [0.58] * dim, "y": [0.0] * dim},
+        if ease:
+            i_val = {"x": [0.42] * dim, "y": [1.0] * dim}
+            o_val = {"x": [0.58] * dim, "y": [0.0] * dim}
+        else:
+            i_val = {"x": [0.0] * dim, "y": [0.0] * dim}
+            o_val = {"x": [1.0] * dim, "y": [1.0] * dim}
+        kfs.append({
+            "t": t_curr,
+            "s": s_curr,
+            "e": s_next,
+            "i": i_val,
+            "o": o_val,
         })
     last_t, last_s = frames[-1]
-    k_list.append({
-        "t": int(last_t),
-        "s": [round(float(x), 3) for x in last_s],
-    })
-    return {"a": 1, "k": k_list}
+    kfs.append({"t": last_t, "s": last_s})
+    return {"a": 1, "k": kfs}
 
 
 def normalize_ks_for_tgs(raw_ks: dict) -> dict:
-    """Ensures any ks dictionary (including LLM output) satisfies Telegram TGS rules."""
+    """Ensures any Groq-generated ks object obeys Telegram's strict rlottie TGS schema."""
     defaults = {
-        "o": [100.0],
-        "r": [0.0],
-        "p": [256.0, 256.0, 0.0],
-        "a": [256.0, 256.0, 0.0],
-        "s": [100.0, 100.0, 100.0],
+        "o": {"a": 0, "k": 100},
+        "r": {"a": 0, "k": 0},
+        "p": {"a": 0, "k": [256, 256, 0]},
+        "a": {"a": 0, "k": [256, 256, 0]},
+        "s": {"a": 0, "k": [100, 100, 100]},
     }
-    clean_ks = {}
-    for prop, default_val in defaults.items():
-        node = raw_ks.get(prop)
-        if not isinstance(node, dict):
-            clean_ks[prop] = {"a": 0, "k": default_val if len(default_val) > 1 else default_val[0]}
+    clean = {}
+    for prop in ("o", "r", "p", "a", "s"):
+        val = raw_ks.get(prop, defaults[prop])
+        if not isinstance(val, dict) or "a" not in val or "k" not in val:
+            clean[prop] = defaults[prop]
             continue
-
-        if node.get("a") == 1 and isinstance(node.get("k"), list) and len(node["k"]) >= 2:
-            parsed = []
-            for kf in node["k"]:
-                if not isinstance(kf, dict) or "t" not in kf or "s" not in kf:
-                    continue
-                s_val = kf["s"] if isinstance(kf["s"], list) else [kf["s"]]
-                if prop in ("p", "a") and len(s_val) == 2:
-                    s_val = [s_val[0], s_val[1], 0.0]
-                elif prop == "s" and len(s_val) == 2:
-                    s_val = [s_val[0], s_val[1], 100.0]
-                elif prop in ("r", "o") and len(s_val) > 1:
-                    s_val = [s_val[0]]
-                parsed.append((int(kf["t"]), [float(v) for v in s_val]))
-            if len(parsed) >= 2:
-                parsed.sort(key=lambda item: item[0])
-                clean_ks[prop] = make_tgs_keyframes(parsed)
-                continue
-
-        k_val = node.get("k", default_val)
-        if prop in ("r", "o"):
-            val = float(k_val[0]) if isinstance(k_val, list) else float(k_val)
-            clean_ks[prop] = {"a": 0, "k": val}
+        if val["a"] == 0:
+            clean[prop] = {"a": 0, "k": val["k"]}
         else:
-            arr = list(k_val) if isinstance(k_val, list) else list(default_val)
-            if len(arr) == 2:
-                arr.append(100.0 if prop == "s" else 0.0)
-            clean_ks[prop] = {"a": 0, "k": [float(v) for v in arr[:3]]}
-
-    return clean_ks
+            k_list = val["k"]
+            if not isinstance(k_list, list) or len(k_list) < 2:
+                clean[prop] = defaults[prop]
+                continue
+            parsed = []
+            for item in k_list:
+                if not isinstance(item, dict) or "t" not in item or "s" not in item:
+                    continue
+                s_val = item["s"]
+                if not isinstance(s_val, list):
+                    s_val = [s_val]
+                parsed.append((int(item["t"]), s_val))
+            if len(parsed) < 2:
+                clean[prop] = defaults[prop]
+            else:
+                parsed.sort(key=lambda x: x[0])
+                clean[prop] = make_tgs_keyframes(parsed, ease=True)
+    return clean
 
 
 def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
@@ -542,7 +568,7 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
             (60, [-100, 100, 100]),
             (90, [-6, 100, 100]),
             (120, [100, 100, 100]),
-        ])
+        ], ease=False)
         return base_ks, False
 
     if "сальто" in p or "кувырок" in p or "оборот" in p:
@@ -554,7 +580,7 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
         base_ks["r"] = make_tgs_keyframes([
             (0, [0]),
             (120, [360]),
-        ])
+        ], ease=False)
         return base_ks, True
 
     if "хихик" in p or "сме" in p or "весел" in p:
@@ -597,7 +623,7 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
         for t in range(0, 121, 10):
             dx = 0 if t in (0, 120) else (10 if (t // 10) % 2 == 1 else -10)
             frames_p.append((t, [256 + dx, 256, 0]))
-        base_ks["p"] = make_tgs_keyframes(frames_p)
+        base_ks["p"] = make_tgs_keyframes(frames_p, ease=False)
         base_ks["s"] = {"a": 0, "k": [104, 104, 100]}
         return base_ks, False
 
@@ -662,7 +688,7 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
             (60, [25]),
             (80, [100]),
             (120, [100]),
-        ])
+        ], ease=False)
         return base_ks, False
 
     if "маятник" in p or "неваляш" in p or "кача" in p:
@@ -727,53 +753,18 @@ def build_valid_tgs_bytes(
     canvas_target = 440 if wide_motion else 492
 
     configs = [
-        (220, 14),
-        (180, 10),
-        (140, 8),
-        (110, 6),
+        (160, 12, 0.45),
+        (140, 10, 0.55),
+        (120, 8, 0.65),
+        (100, 6, 0.80),
+        (84, 5, 0.95),
     ]
 
     last_tgs = b""
-    for grid_size, max_colors in configs:
+    for grid_size, max_colors, rdp_eps in configs:
         shapes = trace_contours_to_shapes(
-            clean_img, grid_size, max_colors, canvas_target
+            clean_img, grid_size, max_colors, canvas_target, rdp_eps
         )
-        if not shapes:
-            shapes = [{
-                "ty": "gr",
-                "it": [
-                    {
-                        "ty": "rc",
-                        "d": 1,
-                        "s": {"a": 0, "k": [200, 200]},
-                        "p": {"a": 0, "k": [256, 256]},
-                        "r": {"a": 0, "k": 24},
-                        "nm": "FallbackRect",
-                    },
-                    {
-                        "ty": "fl",
-                        "c": {"a": 0, "k": [0.2, 0.7, 1.0, 1]},
-                        "o": {"a": 0, "k": 100},
-                        "r": 1,
-                        "nm": "Fill",
-                    },
-                    {
-                        "ty": "tr",
-                        "p": {"a": 0, "k": [0, 0]},
-                        "a": {"a": 0, "k": [0, 0]},
-                        "s": {"a": 0, "k": [100, 100]},
-                        "r": {"a": 0, "k": 0},
-                        "o": {"a": 0, "k": 100},
-                        "nm": "Transform",
-                    },
-                ],
-                "nm": "FallbackGroup",
-                "np": 3,
-                "cix": 2,
-                "bm": 0,
-                "ix": 1,
-            }]
-
         lottie_doc = {
             "v": "5.5.2",
             "fr": 60,
@@ -781,7 +772,7 @@ def build_valid_tgs_bytes(
             "op": 120,
             "w": 512,
             "h": 512,
-            "nm": "Emoji512",
+            "nm": "Sticker512",
             "ddd": 0,
             "tgs": 1,
             "assets": [],
