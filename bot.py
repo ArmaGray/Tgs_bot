@@ -1,0 +1,143 @@
+import asyncio
+import base64
+import gzip
+import io
+import json
+import logging
+import os
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.filters import CommandStart
+from aiohttp import web
+from groq import AsyncGroq
+from PIL import Image
+from rembg import remove
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+PORT = int(os.getenv("PORT", 10000))
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+groq_client = AsyncGroq(api_key=GROQ_API_KEY)
+async def generate_lottie_keyframes(user_prompt: str, render_size: int) -> dict:
+scale_base = round((512 / render_size) * 100, 2)
+half_size = render_size / 2
+system_prompt = (
+f"Ты — эксперт по анимации Lottie JSON (Telegram TGS, 60 FPS, длительность 120 кадров, от
+t=0 до t=120). "
+f"Сгенерируй ТОЛЬКО валидный JSON-объект для свойства 'ks' (Transform) слоя в Lottie по
+запросу пользователя. "
+f"Правила: 1. Анимация зациклена (кадр t=0 и t=120 совпадают). "
+f"2. Центр холста: p = [256, 256, 0], якорь a = [{half_size}, {half_size}, 0]. "
+f"3. Базовый масштаб: [{scale_base}, {scale_base}]. Не превышай его более чем в 1.15 раза.
+"
+f"4. Ответ — СТРОГО чистый JSON без markdown, с ключами: 'o', 'r', 'p', 'a', 's'."
+)
+chat_completion = await groq_client.chat.completions.create(
+messages=[
+{"role": "system", "content": system_prompt},
+{"role": "user", "content": f"Сделай анимацию: {user_prompt}"},
+],
+model="llama-3.3-70b-versatile",
+temperature=0.4,
+response_format={"type": "json_object"},
+)
+return json.loads(chat_completion.choices[0].message.content)
+def remove_bg_and_prepare(image_bytes: bytes) -> Image.Image:
+no_bg_data = remove(image_bytes)
+img = Image.open(io.BytesIO(no_bg_data)).convert("RGBA")
+bbox = img.getbbox()
+if bbox:
+img = img.crop(bbox)
+canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+img.thumbnail((440, 440), Image.Resampling.LANCZOS)
+offset = ((512 - img.width) // 2, (512 - img.height) // 2)
+canvas.paste(img, offset)
+return canvas
+async def build_tgs(canvas: Image.Image, prompt: str) -> bytes | None:
+for render_size in [220, 180, 150, 128, 100]:
+resized = canvas.resize((render_size, render_size), Image.Resampling.LANCZOS)
+buf = io.BytesIO()
+resized.save(buf, format="WEBP", quality=75, method=6)
+b64_img = base64.b64encode(buf.getvalue()).decode("utf-8")
+try:
+ks_data = await generate_lottie_keyframes(prompt, render_size)
+except Exception as e:
+logging.error(f"Groq error: {e}")
+return None
+lottie_json = {
+"v": "5.7.4",
+"fr": 60,
+"ip": 0,
+"op": 120,
+"w": 512,
+"h": 512,
+"nm": "CustomEmojiAI",
+"ddd": 0,
+"assets": [{
+"id": "img_0",
+"w": render_size,
+"h": render_size,
+"u": "",
+"e": 1,
+"p": f"data:image/webp;base64,{b64_img}",
+}],
+"layers": [{
+"ddd": 0,
+"ind": 1,
+"ty": 2,
+"nm": "EmojiLayer",
+"refId": "img_0",
+"sr": 1,
+"ks": ks_data,
+"ip": 0,
+"op": 120,
+"st": 0,
+}],
+}
+tgs_bytes = gzip.compress(json.dumps(lottie_json, separators=(",", ":")).encode("utf-8"))
+if len(tgs_bytes) < 63000:
+return tgs_bytes
+return None
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message):
+await message.answer(
+"Привет! Отправь картинку и в подписи к ней напиши, как её анимировать.\n"
+"Например: «быстро дрожит и пульсирует» или «плавно парит вверх-вниз»."
+)
+@dp.message(F.photo | F.document)
+async def handle_image(message: types.Message):
+prompt = message.caption or "плавная пульсация и легкое покачивание"
+status_msg = await message.answer(f"Вырезаю фон и делаю анимацию: «{prompt}»...")
+if message.photo:
+file_id = message.photo[-1].file_id
+elif message.document and message.document.mime_type and
+message.document.mime_type.startswith("image/"):
+file_id = message.document.file_id
+else:
+await status_msg.edit_text("Отправь именно картинку.")
+return
+file = await bot.get_file(file_id)
+img_io = io.BytesIO()
+await bot.download_file(file.file_path, img_io)
+canvas = await asyncio.to_thread(remove_bg_and_prepare, img_io.getvalue())
+tgs_data = await build_tgs(canvas, prompt)
+if not tgs_data:
+await status_msg.edit_text("Не удалось собрать файл (картинка слишком сложная для лимита
+64 КБ). Попробуй картинку попроще.")
+return
+result_file = types.BufferedInputFile(tgs_data, filename="emoji_512.tgs")
+await message.answer_document(result_file, caption=f"Готово! Анимация: {prompt}")
+await status_msg.delete()
+async def health_check(request):
+return web.Response(text="Bot is running!")
+async def main():
+app = web.Application()
+app.router.add_get("/", health_check)
+runner = web.AppRunner(app)
+await runner.setup()
+site = web.TCPSite(runner, "0.0.0.0", PORT)
+await site.start()
+await bot.delete_webhook(drop_pending_updates=True)
+await dp.start_polling(bot)
+if __name__ == "__main__":
+asyncio.run(main())
