@@ -7,11 +7,12 @@ import os
 import re
 import tempfile
 import xml.etree.ElementTree as ET
+from collections import deque
 
 import aiohttp
-from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
+from aiohttp import web
 from groq import AsyncGroq
 from PIL import Image, ImageFilter
 import vtracer
@@ -19,7 +20,7 @@ import vtracer
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 PORT = int(os.getenv("PORT", 10000))
-RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "")
 
 ALLOWED_USERS = {473133388, 6829293240}
 
@@ -28,105 +29,130 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 groq_client = AsyncGroq(api_key=GROQ_API_KEY)
 
-user_state = {}
+USER_STATE: dict[int, dict] = {}
 
 
-def is_allowed(user_id: int) -> bool:
+def is_authorized(user_id: int | None) -> bool:
     return user_id in ALLOWED_USERS
 
 
-def prepare_clean_image(image_bytes: bytes) -> Image.Image:
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+def classify_animation_mode(prompt: str) -> str:
+    p = prompt.lower()
+    in_place_keywords = [
+        "волна", "волн", "монет", "крутится как монет", "разворот",
+        "прозрачн", "появл", "исчез", "мига", "пульс", "сердц",
+        "дрож", "вибр", "злит", "бешен", "на месте", "свеч", "неон"
+    ]
+    bouncy_keywords = [
+        "прыг", "подпрыг", "хихик", "смех", "смеет", "раду", "лику",
+        "сальто", "кувырок", "маятник", "неваляш", "кача", "испуг",
+        "шок", "парит", "летит", "полет", "полёт", "кива", "стук",
+        "волч", "оборот", "вращ", "груст", "устал", "оседа"
+    ]
+    for kw in bouncy_keywords:
+        if kw in p:
+            return "bouncy"
+    for kw in in_place_keywords:
+        if kw in p:
+            return "in_place"
+    return "bouncy"
 
-    alpha = img.getchannel("A")
-    extrema = alpha.getextrema()
-    has_transparency = extrema[0] < 245
 
-    if not has_transparency:
-        w, h = img.size
-        pixels = img.load()
-        corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
-        bg_colors = [pixels[x, y][:3] for x, y in corners]
+def remove_outer_bg(img: Image.Image) -> Image.Image:
+    img = img.convert("RGBA")
+    w, h = img.size
+    pixels = img.load()
 
-        def is_bg(rgb):
-            for bg in bg_colors:
-                if abs(rgb[0] - bg[0]) + abs(rgb[1] - bg[1]) + abs(rgb[2] - bg[2]) < 55:
-                    return True
-            return False
+    alpha_vals = [pixels[x, y][3] for x in range(0, w, max(1, w // 20)) for y in range(0, h, max(1, h // 20))]
+    if any(a < 240 for a in alpha_vals):
+        return img
 
-        visited = set()
-        stack = [c for c in corners if is_bg(pixels[c[0], c[1]][:3])]
-        for c in stack:
-            visited.add(c)
+    corners = [pixels[0, 0], pixels[w - 1, 0], pixels[0, h - 1], pixels[w - 1, h - 1]]
+    bg_r = sum(c[0] for c in corners) // 4
+    bg_g = sum(c[1] for c in corners) // 4
+    bg_b = sum(c[2] for c in corners) // 4
 
-        while stack:
-            cx, cy = stack.pop()
-            pixels[cx, cy] = (0, 0, 0, 0)
-            for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
-                if 0 <= nx < w and 0 <= ny < h and (nx, ny) not in visited:
-                    if is_bg(pixels[nx, ny][:3]):
-                        visited.add((nx, ny))
-                        stack.append((nx, ny))
+    def is_bg(r, g, b):
+        return abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b) < 65
+
+    visited = [[False] * h for _ in range(w)]
+    q = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            if is_bg(*pixels[x, y][:3]):
+                visited[x][y] = True
+                q.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            if not visited[x][y] and is_bg(*pixels[x, y][:3]):
+                visited[x][y] = True
+                q.append((x, y))
+
+    while q:
+        cx, cy = q.popleft()
+        pixels[cx, cy] = (0, 0, 0, 0)
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx, ny = cx + dx, cy + dy
+            if 0 <= nx < w and 0 <= ny < h and not visited[nx][ny]:
+                if is_bg(*pixels[nx, ny][:3]):
+                    visited[nx][ny] = True
+                    q.append((nx, ny))
+
+    return img
+
+
+def prepare_canvas_1024(image_bytes: bytes, mode: str) -> Image.Image:
+    raw = Image.open(io.BytesIO(image_bytes))
+    img = remove_outer_bg(raw)
 
     bbox = img.getbbox()
     if bbox:
         img = img.crop(bbox)
 
-    canvas_1024 = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
-    img.thumbnail((992, 992), Image.Resampling.LANCZOS)
+    target_512 = 496 if mode == "in_place" else 444
+    target_1024 = target_512 * 2
+
+    img.thumbnail((target_1024, target_1024), Image.Resampling.LANCZOS)
+
+    r, g, b, a = img.split()
+    a = a.filter(ImageFilter.GaussianBlur(radius=1.2))
+    a = a.point(lambda v: 0 if v < 60 else (255 if v > 195 else int((v - 60) * 255 / 135)))
+    img = Image.merge("RGBA", (r, g, b, a))
+
+    canvas = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
     offset = ((1024 - img.width) // 2, (1024 - img.height) // 2)
-    canvas_1024.paste(img, offset)
-
-    r, g, b, a = canvas_1024.split()
-    a_blurred = a.filter(ImageFilter.GaussianBlur(radius=1.8))
-    a_smooth = a_blurred.point(lambda p: 0 if p < 90 else (255 if p > 180 else int((p - 90) * (255 / 90))))
-    canvas_1024 = Image.merge("RGBA", (r, g, b, a_smooth))
-
-    return canvas_1024
+    canvas.paste(img, offset, img)
+    return canvas
 
 
-def trace_to_lottie_shapes(canvas_1024: Image.Image, precision: int = 3) -> list:
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp_png:
-        png_path = tmp_png.name
-    svg_path = png_path + ".svg"
-
-    try:
-        canvas_1024.save(png_path, format="PNG")
+def trace_to_svg(canvas_1024: Image.Image, precision: int = 4) -> str:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        png_path = os.path.join(tmpdir, "in.png")
+        svg_path = os.path.join(tmpdir, "out.svg")
+        canvas_1024.save(png_path, "PNG")
 
         if hasattr(vtracer, "Config"):
             cfg = vtracer.Config()
-            for attr, val in {
+            opts = {
                 "colormode": "color",
                 "hierarchical": "stacked",
                 "mode": "spline",
-                "filter_speckle": 12,
+                "filter_speckle": 6,
                 "color_precision": 6,
                 "layer_difference": 16,
                 "corner_threshold": 80,
-                "length_threshold": 5.0,
-                "max_iterations": 15,
+                "length_threshold": 4.0,
+                "max_iterations": 10,
                 "splice_threshold": 60,
                 "path_precision": precision,
-            }.items():
-                if hasattr(cfg, attr):
-                    setattr(cfg, attr, val)
-            cfg.convert_file(png_path, svg_path)
-        elif hasattr(vtracer, "convert_file"):
-            vtracer.convert_file(
-                png_path,
-                svg_path,
-                colormode="color",
-                hierarchical="stacked",
-                mode="spline",
-                filter_speckle=12,
-                color_precision=6,
-                layer_difference=16,
-                corner_threshold=80,
-                length_threshold=5.0,
-                max_iterations=15,
-                splice_threshold=60,
-                path_precision=precision,
-            )
+            }
+            for k, v in opts.items():
+                if hasattr(cfg, k):
+                    setattr(cfg, k, v)
+            if hasattr(cfg, "convert_file"):
+                cfg.convert_file(png_path, svg_path)
+            else:
+                vtracer.convert_file(png_path, svg_path, cfg)
         else:
             vtracer.convert_image_to_svg_py(
                 png_path,
@@ -134,134 +160,93 @@ def trace_to_lottie_shapes(canvas_1024: Image.Image, precision: int = 3) -> list
                 colormode="color",
                 hierarchical="stacked",
                 mode="spline",
-                filter_speckle=12,
+                filter_speckle=6,
                 color_precision=6,
                 layer_difference=16,
                 corner_threshold=80,
-                length_threshold=5.0,
-                max_iterations=15,
+                length_threshold=4.0,
+                max_iterations=10,
                 splice_threshold=60,
                 path_precision=precision,
             )
 
-        tree = ET.parse(svg_path)
-        root = tree.getroot()
-    finally:
-        if os.path.exists(png_path):
-            os.remove(png_path)
-        if os.path.exists(svg_path):
-            os.remove(svg_path)
-
-    groups = []
-    for elem in root.iter():
-        tag = elem.tag.split("}")[-1]
-        if tag == "path":
-            d = elem.attrib.get("d", "")
-            fill_hex = elem.attrib.get("fill", "#000000")
-            if not d or fill_hex == "none":
-                continue
-
-            tx, ty = 0.0, 0.0
-            transform = elem.attrib.get("transform", "")
-            m_tr = re.search(r"translate\(([-0-9.]+)[,\s]+([-0-9.]+)\)", transform)
-            if m_tr:
-                tx, ty = float(m_tr.group(1)), float(m_tr.group(2))
-
-            subpaths = parse_svg_path_to_lottie(d, tx, ty, scale=0.5)
-            if not subpaths:
-                continue
-
-            rgb = hex_to_rgb01(fill_hex)
-            items = []
-            for sp in subpaths:
-                items.append({
-                    "ty": "sh",
-                    "d": 1,
-                    "ks": {"a": 0, "k": sp},
-                    "nm": "Path",
-                })
-            items.append({
-                "ty": "fl",
-                "c": {"a": 0, "k": rgb + [1]},
-                "o": {"a": 0, "k": 100},
-                "r": 1,
-                "bm": 0,
-                "nm": "Fill",
-            })
-            items.append({
-                "ty": "tr",
-                "p": {"a": 0, "k": [0, 0]},
-                "a": {"a": 0, "k": [0, 0]},
-                "s": {"a": 0, "k": [100, 100]},
-                "r": {"a": 0, "k": 0},
-                "o": {"a": 0, "k": 100},
-            })
-            groups.append({"ty": "gr", "it": items, "nm": "ShapeGroup"})
-
-    groups.reverse()
-    return groups
+        with open(svg_path, "r", encoding="utf-8") as f:
+            return f.read()
 
 
-def hex_to_rgb01(hex_str: str) -> list:
-    hex_str = hex_str.lstrip("#")
-    if len(hex_str) == 3:
-        hex_str = "".join(c * 2 for c in hex_str)
-    if len(hex_str) != 6:
-        return [0.0, 0.0, 0.0]
+def hex_to_lottie_rgb(hex_color: str) -> list[float]:
+    h = hex_color.strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6:
+        return [0.5, 0.5, 0.5, 1.0]
     return [
-        round(int(hex_str[0:2], 16) / 255.0, 3),
-        round(int(hex_str[2:4], 16) / 255.0, 3),
-        round(int(hex_str[4:6], 16) / 255.0, 3),
+        round(int(h[0:2], 16) / 255.0, 4),
+        round(int(h[2:4], 16) / 255.0, 4),
+        round(int(h[4:6], 16) / 255.0, 4),
+        1.0,
     ]
 
 
-def parse_svg_path_to_lottie(d: str, tx: float, ty: float, scale: float = 0.5) -> list:
-    tokens = re.findall(r"[MmLlHhVvCcQqZz]|[-+]?(?:\d+\.\d+|\d+|\.\d+)(?:[eE][-+]?\d+)?", d)
-    subpaths = []
-    v = []
-    i_tan = []
-    o_tan = []
+def parse_svg_path_to_lottie_shapes(d: str, tx: float = 0.0, ty: float = 0.0) -> list[dict]:
+    tokens = re.findall(r"[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?", d)
+    shapes = []
+    idx = 0
+    cmd = ""
     cx, cy = 0.0, 0.0
     sx, sy = 0.0, 0.0
-    cmd = ""
-    idx = 0
+    vertices, in_tangents, out_tangents = [], [], []
+    closed = False
 
-    def next_f():
+    def scale_pt(x: float, y: float) -> list[float]:
+        return [round((x + tx) * 0.5, 2), round((y + ty) * 0.5, 2)]
+
+    def flush():
+        nonlocal vertices, in_tangents, out_tangents, closed
+        if len(vertices) >= 2:
+            shapes.append({
+                "ty": "sh",
+                "ks": {
+                    "a": 0,
+                    "k": {
+                        "i": in_tangents,
+                        "o": out_tangents,
+                        "v": vertices,
+                        "c": closed,
+                    },
+                },
+            })
+        vertices, in_tangents, out_tangents = [], [], []
+        closed = False
+
+    def next_f() -> float:
         nonlocal idx
         val = float(tokens[idx])
         idx += 1
         return val
 
-    def add_pt(px, py, ix=0.0, iy=0.0, ox=0.0, oy=0.0):
-        v.append([round((px + tx) * scale, 2), round((py + ty) * scale, 2)])
-        i_tan.append([round(ix * scale, 2), round(iy * scale, 2)])
-        o_tan.append([round(ox * scale, 2), round(oy * scale, 2)])
-
-    def close_subpath(closed: bool):
-        nonlocal v, i_tan, o_tan
-        if len(v) >= 2:
-            subpaths.append({"c": closed, "v": v, "i": i_tan, "o": o_tan})
-        v, i_tan, o_tan = [], [], []
-
     while idx < len(tokens):
-        t = tokens[idx]
-        if re.match(r"^[MmLlHhVvCcQqZz]$", t):
-            cmd = t
+        tok = tokens[idx]
+        if tok.isalpha():
+            cmd = tok
             idx += 1
             if cmd in ("Z", "z"):
-                close_subpath(True)
                 cx, cy = sx, sy
-                continue
+                closed = True
+                flush()
+            continue
 
         if cmd in ("M", "m"):
-            close_subpath(False)
+            flush()
             x, y = next_f(), next_f()
             if cmd == "m":
                 x += cx
                 y += cy
             cx, cy = x, y
             sx, sy = x, y
-            add_pt(cx, cy)
+            vertices.append(scale_pt(cx, cy))
+            in_tangents.append([0.0, 0.0])
+            out_tangents.append([0.0, 0.0])
             cmd = "L" if cmd == "M" else "l"
 
         elif cmd in ("L", "l"):
@@ -270,26 +255,30 @@ def parse_svg_path_to_lottie(d: str, tx: float, ty: float, scale: float = 0.5) -
                 x += cx
                 y += cy
             cx, cy = x, y
-            add_pt(cx, cy)
+            vertices.append(scale_pt(cx, cy))
+            in_tangents.append([0.0, 0.0])
+            out_tangents.append([0.0, 0.0])
 
         elif cmd in ("H", "h"):
             x = next_f()
             if cmd == "h":
                 x += cx
             cx = x
-            add_pt(cx, cy)
+            vertices.append(scale_pt(cx, cy))
+            in_tangents.append([0.0, 0.0])
+            out_tangents.append([0.0, 0.0])
 
         elif cmd in ("V", "v"):
             y = next_f()
             if cmd == "v":
                 y += cy
             cy = y
-            add_pt(cx, cy)
+            vertices.append(scale_pt(cx, cy))
+            in_tangents.append([0.0, 0.0])
+            out_tangents.append([0.0, 0.0])
 
         elif cmd in ("C", "c"):
-            x1, y1 = next_f(), next_f()
-            x2, y2 = next_f(), next_f()
-            x, y = next_f(), next_f()
+            x1, y1, x2, y2, x, y = next_f(), next_f(), next_f(), next_f(), next_f(), next_f()
             if cmd == "c":
                 x1 += cx
                 y1 += cy
@@ -297,14 +286,15 @@ def parse_svg_path_to_lottie(d: str, tx: float, ty: float, scale: float = 0.5) -
                 y2 += cy
                 x += cx
                 y += cy
-            if o_tan:
-                o_tan[-1] = [round((x1 - cx) * scale, 2), round((y1 - cy) * scale, 2)]
-            add_pt(x, y, ix=(x2 - x), iy=(y2 - y))
+            if vertices:
+                out_tangents[-1] = [round((x1 - cx) * 0.5, 2), round((y1 - cy) * 0.5, 2)]
+            vertices.append(scale_pt(x, y))
+            in_tangents.append([round((x2 - x) * 0.5, 2), round((y2 - y) * 0.5, 2)])
+            out_tangents.append([0.0, 0.0])
             cx, cy = x, y
 
         elif cmd in ("Q", "q"):
-            x1, y1 = next_f(), next_f()
-            x, y = next_f(), next_f()
+            x1, y1, x, y = next_f(), next_f(), next_f(), next_f()
             if cmd == "q":
                 x1 += cx
                 y1 += cy
@@ -314,318 +304,321 @@ def parse_svg_path_to_lottie(d: str, tx: float, ty: float, scale: float = 0.5) -
             c1y = cy + (2.0 / 3.0) * (y1 - cy)
             c2x = x + (2.0 / 3.0) * (x1 - x)
             c2y = y + (2.0 / 3.0) * (y1 - y)
-            if o_tan:
-                o_tan[-1] = [round((c1x - cx) * scale, 2), round((c1y - cy) * scale, 2)]
-            add_pt(x, y, ix=(c2x - x), iy=(c2y - y))
+            if vertices:
+                out_tangents[-1] = [round((c1x - cx) * 0.5, 2), round((c1y - cy) * 0.5, 2)]
+            vertices.append(scale_pt(x, y))
+            in_tangents.append([round((c2x - x) * 0.5, 2), round((c2y - y) * 0.5, 2)])
+            out_tangents.append([0.0, 0.0])
             cx, cy = x, y
         else:
             idx += 1
 
-    close_subpath(False)
-    return subpaths
+    flush()
+    return shapes
 
 
-def make_smooth_keyframes(frames: list) -> list:
-    res = []
-    for idx, f in enumerate(frames):
-        item = {"t": f["t"], "s": f["s"]}
-        if idx < len(frames) - 1:
-            dim = len(f["s"]) if isinstance(f["s"], list) else 1
-            item["i"] = {"x": [0.42] * dim, "y": [1.0] * dim}
-            item["o"] = {"x": [0.58] * dim, "y": [0.0] * dim}
-        res.append(item)
-    return res
+def svg_to_lottie_groups(svg_text: str) -> list[dict]:
+    root = ET.fromstring(svg_text)
+    groups = []
+
+    def walk(elem, tx: float = 0.0, ty: float = 0.0):
+        tr = elem.attrib.get("transform", "")
+        m = re.search(r"translate\(\s*([-+\d.eE]+)(?:[\s,]+([-+\d.eE]+))?\s*\)", tr)
+        if m:
+            tx += float(m.group(1))
+            ty += float(m.group(2) or 0.0)
+
+        tag = elem.tag.split("}")[-1]
+        if tag == "path":
+            d = elem.attrib.get("d", "")
+            fill = elem.attrib.get("fill", "#000000")
+            if fill.lower() == "none" or not d:
+                return
+            sh_list = parse_svg_path_to_lottie_shapes(d, tx, ty)
+            if not sh_list:
+                return
+            items = list(sh_list)
+            items.append({
+                "ty": "fl",
+                "c": {"a": 0, "k": hex_to_lottie_rgb(fill)},
+                "o": {"a": 0, "k": 100},
+                "r": 1,
+                "bm": 0,
+            })
+            items.append({
+                "ty": "tr",
+                "p": {"a": 0, "k": [0, 0]},
+                "a": {"a": 0, "k": [0, 0]},
+                "s": {"a": 0, "k": [100, 100]},
+                "r": {"a": 0, "k": 0},
+                "o": {"a": 0, "k": 100},
+                "sk": {"a": 0, "k": 0},
+                "sa": {"a": 0, "k": 0},
+            })
+            groups.append({"ty": "gr", "it": items, "bm": 0})
+        else:
+            for child in elem:
+                walk(child, tx, ty)
+
+    walk(root)
+    groups.reverse()
+    return groups
 
 
-def fallback_animation(prompt: str) -> dict:
-    p_low = prompt.lower()
-
-    if any(w in p_low for w in ["монет", "3d", "разворот", "переворот", "крутит"]):
-        return {
-            "o": {"a": 0, "k": 100},
-            "r": {"a": 0, "k": 0},
-            "p": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [256, 256, 0]},
-                {"t": 30, "s": [256, 232, 0]},
-                {"t": 60, "s": [256, 256, 0]},
-                {"t": 90, "s": [256, 232, 0]},
-                {"t": 120, "s": [256, 256, 0]},
-            ])},
-            "a": {"a": 0, "k": [256, 256, 0]},
-            "s": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [100, 100, 100]},
-                {"t": 30, "s": [4, 106, 100]},
-                {"t": 60, "s": [-100, 100, 100]},
-                {"t": 90, "s": [-4, 106, 100]},
-                {"t": 120, "s": [100, 100, 100]},
-            ])},
-        }
-
-    if any(w in p_low for w in ["хихик", "смех", "смеет", "ржет", "весел", "улыб"]):
-        return {
-            "o": {"a": 0, "k": 100},
-            "r": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [0]},
-                {"t": 15, "s": [-14]},
-                {"t": 30, "s": [14]},
-                {"t": 45, "s": [-12]},
-                {"t": 60, "s": [12]},
-                {"t": 75, "s": [-14]},
-                {"t": 90, "s": [14]},
-                {"t": 105, "s": [-8]},
-                {"t": 120, "s": [0]},
-            ])},
-            "p": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [256, 256, 0]},
-                {"t": 15, "s": [256, 224, 0]},
-                {"t": 30, "s": [256, 268, 0]},
-                {"t": 45, "s": [256, 228, 0]},
-                {"t": 60, "s": [256, 266, 0]},
-                {"t": 75, "s": [256, 224, 0]},
-                {"t": 90, "s": [256, 268, 0]},
-                {"t": 120, "s": [256, 256, 0]},
-            ])},
-            "a": {"a": 0, "k": [256, 256, 0]},
-            "s": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [100, 100, 100]},
-                {"t": 15, "s": [94, 112, 100]},
-                {"t": 30, "s": [112, 90, 100]},
-                {"t": 45, "s": [95, 110, 100]},
-                {"t": 60, "s": [110, 92, 100]},
-                {"t": 75, "s": [94, 112, 100]},
-                {"t": 90, "s": [112, 90, 100]},
-                {"t": 120, "s": [100, 100, 100]},
-            ])},
-        }
-
-    if any(w in p_low for w in ["прозрач", "появ", "исчез", "тает", "мига", "неон"]):
-        return {
-            "o": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [0]},
-                {"t": 35, "s": [100]},
-                {"t": 85, "s": [100]},
-                {"t": 120, "s": [0]},
-            ])},
-            "r": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [-12]},
-                {"t": 40, "s": [4]},
-                {"t": 85, "s": [0]},
-                {"t": 120, "s": [12]},
-            ])},
-            "p": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [256, 290, 0]},
-                {"t": 35, "s": [256, 250, 0]},
-                {"t": 85, "s": [256, 256, 0]},
-                {"t": 120, "s": [256, 222, 0]},
-            ])},
-            "a": {"a": 0, "k": [256, 256, 0]},
-            "s": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [65, 65, 100]},
-                {"t": 35, "s": [108, 108, 100]},
-                {"t": 85, "s": [100, 100, 100]},
-                {"t": 120, "s": [65, 65, 100]},
-            ])},
-        }
-
-    if any(w in p_low for w in ["зл", "дрож", "тряс", "шок", "испуг", "беш"]):
-        frames_p = []
-        frames_r = []
-        for t in range(0, 121, 10):
-            if t in (0, 120):
-                frames_p.append({"t": t, "s": [256, 256, 0]})
-                frames_r.append({"t": t, "s": [0]})
-            else:
-                dx = 16 if (t // 10) % 2 == 1 else -16
-                dy = -10 if (t // 10) % 3 == 0 else 10
-                ang = 9 if (t // 10) % 2 == 1 else -9
-                frames_p.append({"t": t, "s": [256 + dx, 256 + dy, 0]})
-                frames_r.append({"t": t, "s": [ang]})
-        return {
-            "o": {"a": 0, "k": 100},
-            "r": {"a": 1, "k": make_smooth_keyframes(frames_r)},
-            "p": {"a": 1, "k": make_smooth_keyframes(frames_p)},
-            "a": {"a": 0, "k": [256, 256, 0]},
-            "s": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [100, 100, 100]},
-                {"t": 60, "s": [112, 112, 100]},
-                {"t": 120, "s": [100, 100, 100]},
-            ])},
-        }
-
-    if any(w in p_low for w in ["сальт", "кувыр", "360", "оборот", "волч"]):
-        return {
-            "o": {"a": 0, "k": 100},
-            "r": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [0]},
-                {"t": 60, "s": [180]},
-                {"t": 120, "s": [360]},
-            ])},
-            "p": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [256, 256, 0]},
-                {"t": 60, "s": [256, 226, 0]},
-                {"t": 120, "s": [256, 256, 0]},
-            ])},
-            "a": {"a": 0, "k": [256, 256, 0]},
-            "s": {"a": 1, "k": make_smooth_keyframes([
-                {"t": 0, "s": [100, 100, 100]},
-                {"t": 60, "s": [82, 82, 100]},
-                {"t": 120, "s": [100, 100, 100]},
-            ])},
-        }
-
+def make_kf(t: int, start_val: list[float], end_val: list[float] | None = None, is_last: bool = False) -> dict:
+    if is_last:
+        return {"t": t, "s": start_val}
+    dim = len(start_val)
     return {
-        "o": {"a": 0, "k": 100},
-        "r": {"a": 1, "k": make_smooth_keyframes([
-            {"t": 0, "s": [0]},
-            {"t": 30, "s": [-12]},
-            {"t": 60, "s": [0]},
-            {"t": 90, "s": [12]},
-            {"t": 120, "s": [0]},
-        ])},
-        "p": {"a": 1, "k": make_smooth_keyframes([
-            {"t": 0, "s": [256, 256, 0]},
-            {"t": 30, "s": [256, 224, 0]},
-            {"t": 60, "s": [256, 268, 0]},
-            {"t": 90, "s": [256, 224, 0]},
-            {"t": 120, "s": [256, 256, 0]},
-        ])},
-        "a": {"a": 0, "k": [256, 256, 0]},
-        "s": {"a": 1, "k": make_smooth_keyframes([
-            {"t": 0, "s": [100, 100, 100]},
-            {"t": 30, "s": [94, 112, 100]},
-            {"t": 60, "s": [112, 92, 100]},
-            {"t": 90, "s": [94, 112, 100]},
-            {"t": 120, "s": [100, 100, 100]},
-        ])},
+        "t": t,
+        "s": start_val,
+        "e": end_val if end_val is not None else start_val,
+        "i": {"x": [0.42] * dim, "y": [1.0] * dim},
+        "o": {"x": [0.58] * dim, "y": [0.0] * dim},
     }
 
 
-def boost_and_clamp_ks(ks: dict) -> dict:
-    default_ks = {
+def build_keyframe_series(points: list[tuple[int, list[float]]]) -> dict:
+    kfs = []
+    for idx, (t, val) in enumerate(points):
+        if idx == len(points) - 1:
+            kfs.append(make_kf(t, val, is_last=True))
+        else:
+            kfs.append(make_kf(t, val, points[idx + 1][1], is_last=False))
+    return {"a": 1, "k": kfs}
+
+
+def fallback_ks(prompt: str, mode: str) -> dict:
+    p = prompt.lower()
+    ks = {
         "o": {"a": 0, "k": 100},
         "r": {"a": 0, "k": 0},
         "p": {"a": 0, "k": [256, 256, 0]},
         "a": {"a": 0, "k": [256, 256, 0]},
         "s": {"a": 0, "k": [100, 100, 100]},
     }
-    if not isinstance(ks, dict):
-        return default_ks
 
-    ks["a"] = {"a": 0, "k": [256, 256, 0]}
-
-    p_prop = ks.get("p", default_ks["p"])
-    if isinstance(p_prop, dict) and p_prop.get("a") == 1 and isinstance(p_prop.get("k"), list):
-        frames = []
-        for kf in p_prop["k"]:
-            t = int(kf.get("t", 0))
-            s = kf.get("s", [256, 256, 0])
-            if t == 0 or t >= 118:
-                frames.append({"t": 0 if t == 0 else 120, "s": [256, 256, 0]})
-            else:
-                dx = max(-34, min(34, float(s[0]) - 256.0))
-                dy = max(-34, min(34, float(s[1]) - 256.0))
-                if 0 < abs(dx) < 12:
-                    dx = 16.0 if dx > 0 else -16.0
-                if 0 < abs(dy) < 12:
-                    dy = 18.0 if dy > 0 else -18.0
-                frames.append({"t": t, "s": [round(256 + dx, 1), round(256 + dy, 1), 0]})
-        ks["p"] = {"a": 1, "k": make_smooth_keyframes(frames)}
+    if "монет" in p or "разворот" in p:
+        ks["s"] = build_keyframe_series([
+            (0, [100, 100, 100]),
+            (30, [4, 102, 100]),
+            (60, [-100, 100, 100]),
+            (90, [-4, 102, 100]),
+            (120, [100, 100, 100]),
+        ])
+    elif "волна" in p or "волн" in p:
+        ks["r"] = build_keyframe_series([
+            (0, [0]), (30, [-5]), (60, [0]), (90, [5]), (120, [0])
+        ])
+        ks["s"] = build_keyframe_series([
+            (0, [100, 100, 100]),
+            (30, [103, 97, 100]),
+            (60, [100, 100, 100]),
+            (90, [97, 103, 100]),
+            (120, [100, 100, 100]),
+        ])
+    elif "прозрачн" in p or "появл" in p:
+        ks["o"] = build_keyframe_series([
+            (0, [0]), (30, [100]), (90, [100]), (120, [0])
+        ])
+        ks["s"] = build_keyframe_series([
+            (0, [82, 82, 100]), (30, [100, 100, 100]), (90, [100, 100, 100]), (120, [82, 82, 100])
+        ])
+    elif "мига" in p or "неон" in p:
+        ks["o"] = build_keyframe_series([
+            (0, [100]), (20, [25]), (40, [100]), (60, [25]), (80, [100]), (100, [25]), (120, [100])
+        ])
+    elif "сердц" in p or "пульс" in p:
+        ks["s"] = build_keyframe_series([
+            (0, [100, 100, 100]),
+            (15, [110, 110, 100]),
+            (30, [98, 98, 100]),
+            (45, [112, 112, 100]),
+            (70, [100, 100, 100]),
+            (120, [100, 100, 100]),
+        ])
+    elif "хихик" in p or "смех" in p or "смеет" in p:
+        ks["p"] = build_keyframe_series([
+            (0, [256, 256, 0]),
+            (15, [256, 236, 0]),
+            (30, [256, 256, 0]),
+            (45, [256, 236, 0]),
+            (60, [256, 256, 0]),
+            (75, [256, 236, 0]),
+            (90, [256, 256, 0]),
+            (120, [256, 256, 0]),
+        ])
+        ks["r"] = build_keyframe_series([
+            (0, [0]), (15, [-9]), (30, [9]), (45, [-9]), (60, [9]), (75, [-6]), (90, [0]), (120, [0])
+        ])
+    elif "злит" in p or "дрож" in p or "вибр" in p:
+        ks["p"] = build_keyframe_series([
+            (0, [256, 256, 0]), (10, [244, 252, 0]), (20, [268, 260, 0]),
+            (30, [244, 260, 0]), (40, [268, 252, 0]), (50, [246, 256, 0]),
+            (60, [266, 256, 0]), (75, [250, 254, 0]), (90, [262, 258, 0]),
+            (120, [256, 256, 0])
+        ])
+        ks["s"] = build_keyframe_series([
+            (0, [100, 100, 100]), (45, [106, 106, 100]), (120, [100, 100, 100])
+        ])
+    elif "сальто" in p or "кувырок" in p or "волч" in p or "оборот" in p:
+        ks["p"] = build_keyframe_series([
+            (0, [256, 256, 0]), (60, [256, 218, 0]), (120, [256, 256, 0])
+        ])
+        ks["r"] = build_keyframe_series([
+            (0, [0]), (60, [180]), (120, [360])
+        ])
+    elif "маятник" in p or "неваляш" in p or "кача" in p:
+        ks["r"] = build_keyframe_series([
+            (0, [0]), (30, [-18]), (60, [0]), (90, [18]), (120, [0])
+        ])
+        ks["p"] = build_keyframe_series([
+            (0, [256, 256, 0]), (30, [238, 252, 0]), (60, [256, 256, 0]), (90, [274, 252, 0]), (120, [256, 256, 0])
+        ])
+    elif "груст" in p or "устал" in p or "оседа" in p:
+        ks["p"] = build_keyframe_series([
+            (0, [256, 256, 0]), (60, [256, 282, 0]), (120, [256, 256, 0])
+        ])
+        ks["s"] = build_keyframe_series([
+            (0, [100, 100, 100]), (60, [108, 88, 100]), (120, [100, 100, 100])
+        ])
     else:
-        ks["p"] = {"a": 0, "k": [256, 256, 0]}
-
-    s_prop = ks.get("s", default_ks["s"])
-    if isinstance(s_prop, dict) and s_prop.get("a") == 1 and isinstance(s_prop.get("k"), list):
-        frames = []
-        for kf in s_prop["k"]:
-            t = int(kf.get("t", 0))
-            s = kf.get("s", [100, 100, 100])
-            if t == 0 or t >= 118:
-                frames.append({"t": 0 if t == 0 else 120, "s": [100, 100, 100]})
-            else:
-                sx = max(-112.0, min(114.0, float(s[0])))
-                sy = max(65.0, min(114.0, float(s[1])))
-                frames.append({"t": t, "s": [round(sx, 1), round(sy, 1), 100]})
-        ks["s"] = {"a": 1, "k": make_smooth_keyframes(frames)}
-    else:
-        ks["s"] = {"a": 0, "k": [100, 100, 100]}
-
-    r_prop = ks.get("r", default_ks["r"])
-    if isinstance(r_prop, dict) and r_prop.get("a") == 1 and isinstance(r_prop.get("k"), list):
-        frames = []
-        for kf in r_prop["k"]:
-            t = int(kf.get("t", 0))
-            val = kf.get("s", [0])
-            ang = float(val[0]) if isinstance(val, list) else float(val)
-            if 0 < abs(ang) < 8 and t not in (0, 120):
-                ang = 12.0 if ang > 0 else -12.0
-            frames.append({"t": t, "s": [round(ang, 1)]})
-        ks["r"] = {"a": 1, "k": make_smooth_keyframes(frames)}
-    else:
-        ks["r"] = {"a": 0, "k": 0}
-
-    o_prop = ks.get("o", default_ks["o"])
-    if isinstance(o_prop, dict) and o_prop.get("a") == 1 and isinstance(o_prop.get("k"), list):
-        frames = []
-        for kf in o_prop["k"]:
-            t = int(kf.get("t", 0))
-            val = kf.get("s", [100])
-            op = float(val[0]) if isinstance(val, list) else float(val)
-            op = max(0.0, min(100.0, op))
-            frames.append({"t": t, "s": [round(op, 1)]})
-        ks["o"] = {"a": 1, "k": make_smooth_keyframes(frames)}
-    else:
-        ks["o"] = {"a": 0, "k": 100}
+        ks["p"] = build_keyframe_series([
+            (0, [256, 256, 0]),
+            (30, [256, 224, 0]),
+            (60, [256, 264, 0]),
+            (90, [256, 232, 0]),
+            (120, [256, 256, 0]),
+        ])
+        ks["s"] = build_keyframe_series([
+            (0, [100, 100, 100]),
+            (30, [94, 108, 100]),
+            (60, [108, 92, 100]),
+            (90, [96, 106, 100]),
+            (120, [100, 100, 100]),
+        ])
+        ks["r"] = build_keyframe_series([
+            (0, [0]), (30, [-8]), (60, [0]), (90, [8]), (120, [0])
+        ])
 
     return ks
 
 
-async def generate_lottie_keyframes(user_prompt: str) -> dict:
-    sys_msg = (
-        "Ты создаешь выразительную 2D-анимацию Lottie JSON (60 FPS, 120 кадров от t=0 до t=120, холст 512x512). "
-        "Верни ТОЛЬКО валидный JSON с ключами o, r, p, a, s. "
-        "Делай движения заметными, живыми и амплитудными: прыжки по Y на 24-32px, наклоны на 12-18 градусов, "
-        "растяжение/сжатие масштаба от 88 до 113% (для эффекта монетки меняй scale X от 100 до 4 и -100). "
-        "Обязательно верни объект в исходную позу p=[256,256,0], s=[100,100,100] на кадрах t=0 и t=120."
+def normalize_and_clamp_ks(ks: dict, mode: str) -> dict:
+    max_shift = 8 if mode == "in_place" else 34
+    max_scale = 104.0 if mode == "in_place" else 112.0
+    min_scale = 85.0
+
+    def clamp_val(prop: str, val: list[float]) -> list[float]:
+        if prop == "p":
+            x = max(256 - max_shift, min(256 + max_shift, float(val[0])))
+            y = max(256 - max_shift, min(256 + max_shift, float(val[1])))
+            return [round(x, 2), round(y, 2), 0]
+        if prop == "s":
+            sx = float(val[0])
+            sy = float(val[1])
+            if abs(sx) >= 15:
+                sign_x = -1.0 if sx < 0 else 1.0
+                sx = sign_x * max(min_scale, min(max_scale, abs(sx)))
+            sy = max(min_scale, min(max_scale, sy))
+            return [round(sx, 2), round(sy, 2), 100]
+        if prop == "o":
+            return [round(max(0.0, min(100.0, float(val[0]))), 2)]
+        if prop == "r":
+            return [round(float(val[0]), 2)]
+        return val
+
+    res = {
+        "o": {"a": 0, "k": 100},
+        "r": {"a": 0, "k": 0},
+        "p": {"a": 0, "k": [256, 256, 0]},
+        "a": {"a": 0, "k": [256, 256, 0]},
+        "s": {"a": 0, "k": [100, 100, 100]},
+    }
+
+    for prop in ("o", "r", "p", "s"):
+        if prop not in ks or not isinstance(ks[prop], dict):
+            continue
+        block = ks[prop]
+        if block.get("a") == 1 and isinstance(block.get("k"), list) and len(block["k"]) >= 2:
+            pts = []
+            for item in block["k"]:
+                if isinstance(item, dict) and "t" in item and "s" in item:
+                    t = int(item["t"])
+                    s_raw = item["s"] if isinstance(item["s"], list) else [item["s"]]
+                    pts.append((t, clamp_val(prop, s_raw)))
+            if len(pts) >= 2:
+                pts[0] = (0, pts[0][1])
+                pts[-1] = (120, pts[0][1])
+                res[prop] = build_keyframe_series(pts)
+        elif block.get("a") == 0 and "k" in block:
+            raw_k = block["k"] if isinstance(block["k"], list) else [block["k"]]
+            res[prop] = {"a": 0, "k": clamp_val(prop, raw_k)}
+
+    return res
+
+
+async def get_ai_ks(prompt: str, mode: str) -> dict:
+    if not GROQ_API_KEY:
+        return fallback_ks(prompt, mode)
+
+    bounds_hint = (
+        "Объект почти на весь экран (496x496 из 512). Двигай на месте без сдвига позиции (p всегда [256,256,0]), масштаб не выше 103."
+        if mode == "in_place"
+        else "Объект размера 444x444 из 512. Сделай выразительную анимацию со сдвигом позиции до +-32 пикселей, наклоном до 16 градусов и масштабом до 110."
     )
+
+    sys_msg = (
+        "Ты генератор 2D-анимации Lottie JSON для Telegram TGS (60 FPS, 120 кадров, t от 0 до 120). "
+        "Верни ТОЛЬКО чистый JSON-объект для блока 'ks' с ключами 'o', 'r', 'p', 's'. "
+        "Кадр t=0 и кадр t=120 должны быть идентичны (зацикленная анимация). "
+        "Базовая позиция p=[256,256,0], базовый масштаб s=[100,100,100], прозрачность o=[100], поворот r=[0]. "
+        + bounds_hint
+    )
+
     try:
         resp = await asyncio.wait_for(
             groq_client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
                 messages=[
                     {"role": "system", "content": sys_msg},
-                    {"role": "user", "content": f"Сделай яркую, хорошо заметную анимацию: {user_prompt}"},
+                    {"role": "user", "content": f"Создай 2D анимацию для команды: {prompt}"},
                 ],
-                model="llama-3.3-70b-versatile",
-                temperature=0.5,
-                response_format={"type": "json_object"},
+                temperature=0.45,
             ),
-            timeout=20.0,
+            timeout=25.0,
         )
-        raw = resp.choices[0].message.content.strip()
-        m = re.search(r"\{.*\}", raw, re.DOTALL)
-        parsed = json.loads(m.group(0) if m else raw)
-        return boost_and_clamp_ks(parsed)
+        text = resp.choices[0].message.content.strip()
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if not m:
+            return fallback_ks(prompt, mode)
+        raw_ks = json.loads(m.group(0))
+        return normalize_and_clamp_ks(raw_ks, mode)
     except Exception as e:
         logging.warning(f"Groq fallback triggered: {e}")
-        return fallback_animation(user_prompt)
+        return fallback_ks(prompt, mode)
 
 
-async def build_tgs_bytes(image_bytes: bytes, prompt: str) -> bytes | None:
-    canvas_1024 = await asyncio.to_thread(prepare_clean_image, image_bytes)
-    ks_data = await generate_lottie_keyframes(prompt)
+async def build_tgs_from_image(image_bytes: bytes, prompt: str) -> bytes | None:
+    mode = classify_animation_mode(prompt)
+    canvas_1024 = await asyncio.to_thread(prepare_canvas_1024, image_bytes, mode)
+    ks_data = await get_ai_ks(prompt, mode)
 
     for precision in (4, 3, 2, 1):
-        shapes = await asyncio.to_thread(trace_to_lottie_shapes, canvas_1024, precision)
-        if not shapes:
+        svg_text = await asyncio.to_thread(trace_to_svg, canvas_1024, precision)
+        groups = await asyncio.to_thread(svg_to_lottie_groups, svg_text)
+        if not groups:
             return None
 
-        lottie_obj = {
+        lottie_doc = {
+            "tgs": 1,
             "v": "5.5.2",
             "fr": 60,
             "ip": 0,
             "op": 120,
             "w": 512,
             "h": 512,
-            "nm": "EmojiTGS",
+            "nm": "CustomEmoji",
             "ddd": 0,
             "assets": [],
             "layers": [
@@ -637,7 +630,7 @@ async def build_tgs_bytes(image_bytes: bytes, prompt: str) -> bytes | None:
                     "sr": 1,
                     "ks": ks_data,
                     "ao": 0,
-                    "shapes": shapes,
+                    "shapes": groups,
                     "ip": 0,
                     "op": 120,
                     "st": 0,
@@ -646,44 +639,44 @@ async def build_tgs_bytes(image_bytes: bytes, prompt: str) -> bytes | None:
             ],
         }
 
-        raw_json = json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8")
-        tgs_bytes = gzip.compress(raw_json, compresslevel=9)
-        if len(tgs_bytes) < 63500:
-            return tgs_bytes
+        raw_json = json.dumps(lottie_doc, separators=(",", ":")).encode("utf-8")
+        compressed = gzip.compress(raw_json, compresslevel=9)
+        if len(compressed) <= 64000:
+            return compressed
 
     return None
 
 
 async def process_and_send(message: types.Message, image_bytes: bytes, prompt: str):
-    status = await message.answer(f"⏳ Делаю гладкий вектор и анимацию: «{prompt}»...")
+    status = await message.answer(f"⏳ Создаю векторный .tgs (60 FPS): «{prompt}»...")
     try:
-        tgs_data = await build_tgs_bytes(image_bytes, prompt)
-        if not tgs_data:
-            await status.edit_text("❌ Не удалось уложить файл в лимит Telegram (64 КБ). Попробуй картинку попроще.")
+        tgs_bytes = await build_tgs_from_image(image_bytes, prompt)
+        if not tgs_bytes:
+            await status.edit_text("❌ Картинка слишком сложная для лимита 64 КБ. Попробуй изображение с меньшим числом мелких деталей.")
             return
-
-        doc = types.BufferedInputFile(tgs_data, filename="emoji_512.tgs")
-        await message.answer_document(
-            doc,
-            caption=f"✅ Готово! Анимация: {prompt} (512×512, 60 FPS)",
-        )
+        doc = types.BufferedInputFile(tgs_bytes, filename="emoji_512.tgs")
+        await message.answer_document(doc, caption=f"✅ Анимация: {prompt}")
         await status.delete()
     except Exception as e:
-        logging.exception("Build failed")
-        await status.edit_text(f"❌ Ошибка при сборке: {type(e).__name__}")
+        logging.exception("Build error")
+        await status.edit_text(f"❌ Ошибка при сборке: {type(e).__name__}: {e}")
 
 
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
-    if not is_allowed(message.from_user.id):
+    if not is_authorized(message.from_user.id if message.from_user else None):
         return
-    msg_text = "Привет! Присылай картинку файлом (или фото), а команду движения пиши до, после или в подписи. Например: Хихикает, Крутится как монетка, Появляется из прозрачности, Злится и дрожит."
-    await message.answer(msg_text)
+    await message.answer(
+        "Привет! Отправь или перешли мне картинку файлом, а команду движения напиши ДО, ПОСЛЕ или в подписи.
+"
+        "Примеры: «Плавная волна», «Прыгает от радости», «Хихикает», «Крутится как монетка», «Появляется из прозрачности»."
+    )
 
 
 @dp.message(F.photo | F.document)
 async def handle_media(message: types.Message):
-    if not is_allowed(message.from_user.id):
+    uid = message.from_user.id if message.from_user else None
+    if not is_authorized(uid):
         return
 
     if message.photo:
@@ -693,70 +686,64 @@ async def handle_media(message: types.Message):
     else:
         return
 
-    file = await bot.get_file(file_id)
+    tg_file = await bot.get_file(file_id)
     buf = io.BytesIO()
-    await bot.download_file(file.file_path, buf)
+    await bot.download_file(tg_file.file_path, buf)
     img_bytes = buf.getvalue()
 
-    uid = message.from_user.id
-    state = user_state.setdefault(uid, {})
-    state["image"] = img_bytes
+    state = USER_STATE.setdefault(uid, {})
+    state["last_image"] = img_bytes
 
-    prompt = message.caption or state.pop("pending_prompt", None)
-    if not prompt:
-        await message.answer("Картинку получила! Теперь напиши сообщением, какую анимацию сделать.")
-        return
-
-    await process_and_send(message, img_bytes, prompt)
+    prompt = (message.caption or "").strip() or state.pop("pending_prompt", "")
+    if prompt:
+        await process_and_send(message, img_bytes, prompt)
+    else:
+        await message.answer("🖼 Картинку получила! Теперь напиши текстом, какую анимацию сделать:")
 
 
 @dp.message(F.text)
 async def handle_text(message: types.Message):
-    if not is_allowed(message.from_user.id):
+    uid = message.from_user.id if message.from_user else None
+    if not is_authorized(uid):
         return
 
-    prompt = message.text.strip()
+    prompt = (message.text or "").strip()
     if not prompt or prompt.startswith("/"):
         return
 
-    uid = message.from_user.id
-    state = user_state.setdefault(uid, {})
-    img_bytes = state.get("image")
-
-    if not img_bytes:
+    state = USER_STATE.setdefault(uid, {})
+    if "last_image" in state:
+        await process_and_send(message, state["last_image"], prompt)
+    else:
         state["pending_prompt"] = prompt
-        await message.answer(f"Запомнила команду: «{prompt}». Теперь отправь картинку файлом или фото!")
-        return
-
-    await process_and_send(message, img_bytes, prompt)
+        await message.answer(f"✍️ Запомнила команду «{prompt}». Теперь отправь картинку файлом!")
 
 
-async def health_check(request):
+async def health(request):
     return web.Response(text="Bot is running!")
 
 
-async def keep_alive_loop():
-    await asyncio.sleep(30)
+async def keep_alive():
     while True:
+        await asyncio.sleep(600)
         if RENDER_EXTERNAL_URL:
             try:
                 async with aiohttp.ClientSession() as session:
-                    async with session.get(RENDER_EXTERNAL_URL, timeout=10) as resp:
-                        logging.info(f"Self-ping status: {resp.status}")
+                    async with session.get(RENDER_EXTERNAL_URL) as resp:
+                        logging.info(f"Keep-alive ping: {resp.status}")
             except Exception as e:
-                logging.warning(f"Self-ping error: {e}")
-        await asyncio.sleep(600)
+                logging.warning(f"Keep-alive failed: {e}")
 
 
 async def main():
     app = web.Application()
-    app.router.add_get("/", health_check)
+    app.router.add_get("/", health)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
-    asyncio.create_task(keep_alive_loop())
+    asyncio.create_task(keep_alive())
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot)
 
