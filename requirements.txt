@@ -3,3 +3,4 @@ aiohttp
 groq
 pillow
 vtracer
+numpy
