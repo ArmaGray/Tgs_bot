@@ -195,7 +195,6 @@ def trace_contours_to_shapes(
         "c": {"a": 0, "k": [round(r, 3), round(g, 3), round(b, 3), 1]},
         "o": {"a": 0, "k": 100},
         "r": 1,
-        "bm": 0,
         "nm": "Fill",
     })
     group_items.append({
@@ -205,8 +204,6 @@ def trace_contours_to_shapes(
         "s": {"a": 0, "k": [100, 100]},
         "r": {"a": 0, "k": 0},
         "o": {"a": 0, "k": 100},
-        "sk": {"a": 0, "k": 0},
-        "sa": {"a": 0, "k": 0},
         "nm": "Transform",
     })
 
@@ -216,11 +213,81 @@ def trace_contours_to_shapes(
         "nm": f"ColorGroup_{idx}",
         "np": len(group_items),
         "cix": 2,
-        "bm": 0,
         "ix": idx + 1,
     })
 
   return shapes
+
+
+def make_tgs_keyframes(
+    points: list[tuple[int, list[float]]], linear: bool = False
+) -> dict:
+  dim = len(points[0][1])
+  if linear:
+    in_x = [0.0] * dim
+    in_y = [0.0] * dim
+    out_x = [1.0] * dim
+    out_y = [1.0] * dim
+  else:
+    in_x = [0.667] * dim
+    in_y = [1.0] * dim
+    out_x = [0.333] * dim
+    out_y = [0.0] * dim
+
+  k_list = []
+  for idx in range(len(points)):
+    t_curr, s_curr = points[idx]
+    if idx < len(points) - 1:
+      _, s_next = points[idx + 1]
+      k_list.append({
+          "i": {"x": in_x, "y": in_y},
+          "o": {"x": out_x, "y": out_y},
+          "t": t_curr,
+          "s": s_curr,
+          "e": s_next,
+      })
+    else:
+      k_list.append({
+          "t": t_curr,
+          "s": s_curr,
+      })
+  return {"a": 1, "k": k_list}
+
+
+def normalize_prop_for_tgs(prop: dict, default_val: list[float]) -> dict:
+  if not isinstance(prop, dict) or prop.get("a") != 1:
+    val = prop.get("k", default_val) if isinstance(prop, dict) else default_val
+    if isinstance(val, (int, float)):
+      val = [val]
+    return {"a": 0, "k": val if len(val) > 1 else val[0]}
+
+  raw_k = prop.get("k", [])
+  if not isinstance(raw_k, list) or len(raw_k) < 2:
+    return {"a": 0, "k": default_val if len(default_val) > 1 else default_val[0]}
+
+  points = []
+  for item in raw_k:
+    if not isinstance(item, dict) or "t" not in item or "s" not in item:
+      continue
+    s_val = item["s"]
+    if isinstance(s_val, (int, float)):
+      s_val = [s_val]
+    points.append((int(item["t"]), [float(v) for v in s_val]))
+
+  if len(points) < 2:
+    return {"a": 0, "k": default_val if len(default_val) > 1 else default_val[0]}
+
+  return make_tgs_keyframes(points, linear=False)
+
+
+def normalize_ks_for_tgs(ks_data: dict) -> dict:
+  return {
+      "o": normalize_prop_for_tgs(ks_data.get("o", {}), [100]),
+      "r": normalize_prop_for_tgs(ks_data.get("r", {}), [0]),
+      "p": normalize_prop_for_tgs(ks_data.get("p", {}), [256, 256, 0]),
+      "a": normalize_prop_for_tgs(ks_data.get("a", {}), [256, 256, 0]),
+      "s": normalize_prop_for_tgs(ks_data.get("s", {}), [100, 100, 100]),
+  }
 
 
 def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
@@ -235,210 +302,156 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
   }
 
   if "монет" in p or "разворот" in p:
-    base_ks["s"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [100, 100, 100]},
-            {"t": 30, "s": [6, 100, 100]},
-            {"t": 60, "s": [-100, 100, 100]},
-            {"t": 90, "s": [-6, 100, 100]},
-            {"t": 120, "s": [100, 100, 100]},
-        ],
-    }
+    base_ks["s"] = make_tgs_keyframes([
+        (0, [100, 100, 100]),
+        (30, [6, 100, 100]),
+        (60, [-100, 100, 100]),
+        (90, [-6, 100, 100]),
+        (120, [100, 100, 100]),
+    ], linear=True)
     return base_ks, False
 
   if "сальто" in p or "кувырок" in p or "оборот" in p:
-    base_ks["p"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [256, 270, 0]},
-            {"t": 60, "s": [256, 210, 0]},
-            {"t": 120, "s": [256, 270, 0]},
-        ],
-    }
-    base_ks["r"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [0]},
-            {"t": 120, "s": [360]},
-        ],
-    }
+    base_ks["p"] = make_tgs_keyframes([
+        (0, [256, 270, 0]),
+        (60, [256, 210, 0]),
+        (120, [256, 270, 0]),
+    ])
+    base_ks["r"] = make_tgs_keyframes([
+        (0, [0]),
+        (120, [360]),
+    ], linear=True)
     return base_ks, True
 
   if "хихик" in p or "сме" in p or "весел" in p:
-    base_ks["p"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [256, 256, 0]},
-            {"t": 20, "s": [256, 236, 0]},
-            {"t": 40, "s": [256, 256, 0]},
-            {"t": 60, "s": [256, 236, 0]},
-            {"t": 80, "s": [256, 256, 0]},
-            {"t": 100, "s": [256, 236, 0]},
-            {"t": 120, "s": [256, 256, 0]},
-        ],
-    }
-    base_ks["r"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [0]},
-            {"t": 30, "s": [-10]},
-            {"t": 90, "s": [10]},
-            {"t": 120, "s": [0]},
-        ],
-    }
+    base_ks["p"] = make_tgs_keyframes([
+        (0, [256, 256, 0]),
+        (20, [256, 236, 0]),
+        (40, [256, 256, 0]),
+        (60, [256, 236, 0]),
+        (80, [256, 256, 0]),
+        (100, [256, 236, 0]),
+        (120, [256, 256, 0]),
+    ])
+    base_ks["r"] = make_tgs_keyframes([
+        (0, [0]),
+        (30, [-10]),
+        (90, [10]),
+        (120, [0]),
+    ])
     return base_ks, True
 
   if "прыг" in p or "раду" in p or "желе" in p or "мяч" in p:
-    base_ks["p"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [256, 276, 0]},
-            {"t": 30, "s": [256, 210, 0]},
-            {"t": 60, "s": [256, 276, 0]},
-            {"t": 90, "s": [256, 210, 0]},
-            {"t": 120, "s": [256, 276, 0]},
-        ],
-    }
-    base_ks["s"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [112, 86, 100]},
-            {"t": 30, "s": [90, 112, 100]},
-            {"t": 60, "s": [112, 86, 100]},
-            {"t": 90, "s": [90, 112, 100]},
-            {"t": 120, "s": [112, 86, 100]},
-        ],
-    }
+    base_ks["p"] = make_tgs_keyframes([
+        (0, [256, 276, 0]),
+        (30, [256, 210, 0]),
+        (60, [256, 276, 0]),
+        (90, [256, 210, 0]),
+        (120, [256, 276, 0]),
+    ])
+    base_ks["s"] = make_tgs_keyframes([
+        (0, [112, 86, 100]),
+        (30, [90, 112, 100]),
+        (60, [112, 86, 100]),
+        (90, [90, 112, 100]),
+        (120, [112, 86, 100]),
+    ])
     return base_ks, True
 
   if "зл" in p or "дрож" in p or "вибр" in p or "тряс" in p:
-    frames_p = []
+    pts = []
     for t in range(0, 121, 10):
       dx = 0 if t in (0, 120) else (10 if (t // 10) % 2 == 1 else -10)
-      frames_p.append({"t": t, "s": [256 + dx, 256, 0]})
-    base_ks["p"] = {"a": 1, "k": frames_p}
+      pts.append((t, [256 + dx, 256, 0]))
+    base_ks["p"] = make_tgs_keyframes(pts, linear=True)
     base_ks["s"] = {"a": 0, "k": [104, 104, 100]}
     return base_ks, False
 
   if "груст" in p or "вздох" in p or "устал" in p:
-    base_ks["p"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [256, 250, 0]},
-            {"t": 65, "s": [256, 278, 0]},
-            {"t": 120, "s": [256, 250, 0]},
-        ],
-    }
-    base_ks["s"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [100, 100, 100]},
-            {"t": 65, "s": [106, 90, 100]},
-            {"t": 120, "s": [100, 100, 100]},
-        ],
-    }
+    base_ks["p"] = make_tgs_keyframes([
+        (0, [256, 250, 0]),
+        (65, [256, 278, 0]),
+        (120, [256, 250, 0]),
+    ])
+    base_ks["s"] = make_tgs_keyframes([
+        (0, [100, 100, 100]),
+        (65, [106, 90, 100]),
+        (120, [100, 100, 100]),
+    ])
     return base_ks, False
 
   if "испуг" in p or "шок" in p or "отскок" in p:
-    base_ks["p"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [256, 266, 0]},
-            {"t": 15, "s": [256, 218, 0]},
-            {"t": 80, "s": [256, 222, 0]},
-            {"t": 120, "s": [256, 266, 0]},
-        ],
-    }
-    base_ks["s"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [100, 100, 100]},
-            {"t": 15, "s": [88, 114, 100]},
-            {"t": 80, "s": [92, 108, 100]},
-            {"t": 120, "s": [100, 100, 100]},
-        ],
-    }
+    base_ks["p"] = make_tgs_keyframes([
+        (0, [256, 266, 0]),
+        (15, [256, 218, 0]),
+        (80, [256, 222, 0]),
+        (120, [256, 266, 0]),
+    ])
+    base_ks["s"] = make_tgs_keyframes([
+        (0, [100, 100, 100]),
+        (15, [88, 114, 100]),
+        (80, [92, 108, 100]),
+        (120, [100, 100, 100]),
+    ])
     return base_ks, True
 
   if "сердц" in p or "пульс" in p:
-    base_ks["s"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [94, 94, 100]},
-            {"t": 15, "s": [108, 108, 100]},
-            {"t": 30, "s": [96, 96, 100]},
-            {"t": 45, "s": [106, 106, 100]},
-            {"t": 70, "s": [94, 94, 100]},
-            {"t": 120, "s": [94, 94, 100]},
-        ],
-    }
+    base_ks["s"] = make_tgs_keyframes([
+        (0, [94, 94, 100]),
+        (15, [108, 108, 100]),
+        (30, [96, 96, 100]),
+        (45, [106, 106, 100]),
+        (70, [94, 94, 100]),
+        (120, [94, 94, 100]),
+    ])
     return base_ks, False
 
   if "появл" in p or "исчез" in p or "fade" in p:
-    base_ks["o"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [10]},
-            {"t": 50, "s": [100]},
-            {"t": 90, "s": [100]},
-            {"t": 120, "s": [10]},
-        ],
-    }
-    base_ks["s"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [85, 85, 100]},
-            {"t": 50, "s": [100, 100, 100]},
-            {"t": 120, "s": [85, 85, 100]},
-        ],
-    }
+    base_ks["o"] = make_tgs_keyframes([
+        (0, [10]),
+        (50, [100]),
+        (90, [100]),
+        (120, [10]),
+    ])
+    base_ks["s"] = make_tgs_keyframes([
+        (0, [85, 85, 100]),
+        (50, [100, 100, 100]),
+        (120, [85, 85, 100]),
+    ])
     return base_ks, False
 
   if "неон" in p or "мига" in p or "мерц" in p:
-    base_ks["o"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [100]},
-            {"t": 20, "s": [30]},
-            {"t": 40, "s": [100]},
-            {"t": 60, "s": [25]},
-            {"t": 80, "s": [100]},
-            {"t": 120, "s": [100]},
-        ],
-    }
+    base_ks["o"] = make_tgs_keyframes([
+        (0, [100]),
+        (20, [30]),
+        (40, [100]),
+        (60, [25]),
+        (80, [100]),
+        (120, [100]),
+    ], linear=True)
     return base_ks, False
 
   if "маятник" in p or "неваляш" in p or "кача" in p:
     base_ks["a"] = {"a": 0, "k": [256, 460, 0]}
     base_ks["p"] = {"a": 0, "k": [256, 460, 0]}
-    base_ks["r"] = {
-        "a": 1,
-        "k": [
-            {"t": 0, "s": [0]},
-            {"t": 30, "s": [-16]},
-            {"t": 90, "s": [16]},
-            {"t": 120, "s": [0]},
-        ],
-    }
+    base_ks["r"] = make_tgs_keyframes([
+        (0, [0]),
+        (30, [-16]),
+        (90, [16]),
+        (120, [0]),
+    ])
     return base_ks, True
 
-  base_ks["p"] = {
-      "a": 1,
-      "k": [
-          {"t": 0, "s": [256, 266, 0]},
-          {"t": 60, "s": [256, 244, 0]},
-          {"t": 120, "s": [256, 266, 0]},
-      ],
-  }
-  base_ks["r"] = {
-      "a": 1,
-      "k": [
-          {"t": 0, "s": [-4]},
-          {"t": 60, "s": [4]},
-          {"t": 120, "s": [-4]},
-      ],
-  }
+  base_ks["p"] = make_tgs_keyframes([
+      (0, [256, 266, 0]),
+      (60, [256, 244, 0]),
+      (120, [256, 266, 0]),
+  ])
+  base_ks["r"] = make_tgs_keyframes([
+      (0, [-4]),
+      (60, [4]),
+      (120, [-4]),
+  ])
   return base_ks, False
 
 
@@ -466,7 +479,7 @@ async def ask_groq_ks(prompt: str) -> dict | None:
     )
     data = json.loads(resp.choices[0].message.content)
     if all(k in data for k in ("o", "r", "p", "a", "s")):
-      return data
+      return normalize_ks_for_tgs(data)
   except Exception as e:
     logging.warning(f"Groq fallback triggered: {e}")
   return None
@@ -515,7 +528,6 @@ def build_valid_tgs_bytes(
             "ip": 0,
             "op": 120,
             "st": 0,
-            "bm": 0,
         }],
     }
     raw_json = json.dumps(lottie_doc, separators=(",", ":")).encode("utf-8")
