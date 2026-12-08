@@ -660,12 +660,9 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     get_user_config(user_id)
     text = (
-        "Отправь **SVG** (прямой вектор без потери качества) или картинку (**PNG / WebP / JPG**), "
-        "и я превращу её в анимированный стикер **.tgs**.
-
-"
-        "• SVG переносится напрямую в кривые Безье Lottie.
-"
+        "Отправь *SVG* (прямой вектор без потери качества) или картинку (*PNG / WebP / JPG*), "
+        "и я превращу её в анимированный стикер *.tgs*.\n\n"
+        "• SVG переносится напрямую в кривые Безье Lottie.\n"
         "• Растровые картинки автоматически векторизуются со сглаживанием."
     )
     await update.message.reply_text(text, parse_mode="Markdown", reply_markup=build_settings_keyboard(user_id))
