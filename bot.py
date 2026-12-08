@@ -3,6 +3,7 @@ import gzip
 import io
 import json
 import logging
+import math
 import os
 import traceback
 
@@ -11,7 +12,7 @@ from aiogram.filters import CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiohttp import web
 from groq import AsyncGroq
-from PIL import Image
+from PIL import Image, ImageFilter
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
@@ -113,82 +114,272 @@ def remove_solid_bg(img: Image.Image) -> Image.Image:
   return rgba
 
 
+def _extract_contours(
+    mask_grid: list[list[bool]], w: int, h: int
+) -> list[list[tuple[float, float]]]:
+  """Marching squares contour extraction with 0.5 subpixel midpoints for smooth diagonals."""
+  edges: dict[tuple[int, int], list[tuple[int, int]]] = {}
+
+  def add_edge(p1: tuple[int, int], p2: tuple[int, int]):
+    edges.setdefault(p1, []).append(p2)
+
+  for y in range(h):
+    for x in range(w):
+      if not mask_grid[y][x]:
+        continue
+      top = y > 0 and mask_grid[y - 1][x]
+      bottom = y + 1 < h and mask_grid[y + 1][x]
+      left = x > 0 and mask_grid[y][x - 1]
+      right = x + 1 < w and mask_grid[y][x + 1]
+
+      tl = (2 * x, 2 * y)
+      tr = (2 * x + 2, 2 * y)
+      br = (2 * x + 2, 2 * y + 2)
+      bl = (2 * x, 2 * y + 2)
+
+      tm = (2 * x + 1, 2 * y)
+      rm = (2 * x + 2, 2 * y + 1)
+      bm = (2 * x + 1, 2 * y + 2)
+      lm = (2 * x, 2 * y + 1)
+
+      if not top and not left:
+        if x > 0 and y > 0 and mask_grid[y - 1][x - 1]:
+          add_edge(lm, tl)
+          add_edge(tl, tm)
+        else:
+          add_edge(lm, tm)
+      elif not top:
+        add_edge(tl, tm)
+      elif not left:
+        add_edge(lm, tl)
+
+      if not top and not right:
+        if x + 1 < w and y > 0 and mask_grid[y - 1][x + 1]:
+          add_edge(tm, tr)
+          add_edge(tr, rm)
+        else:
+          add_edge(tm, rm)
+      elif not top:
+        add_edge(tm, tr)
+      elif not right:
+        add_edge(tr, rm)
+
+      if not bottom and not right:
+        if x + 1 < w and y + 1 < h and mask_grid[y + 1][x + 1]:
+          add_edge(rm, br)
+          add_edge(br, bm)
+        else:
+          add_edge(rm, bm)
+      elif not bottom:
+        add_edge(br, bm)
+      elif not right:
+        add_edge(rm, br)
+
+      if not bottom and not left:
+        if x > 0 and y + 1 < h and mask_grid[y + 1][x - 1]:
+          add_edge(bm, bl)
+          add_edge(bl, lm)
+        else:
+          add_edge(bm, lm)
+      elif not bottom:
+        add_edge(bm, bl)
+      elif not left:
+        add_edge(bl, lm)
+
+  contours = []
+  while edges:
+    start = next(iter(edges))
+    poly = [start]
+    curr = edges[start].pop()
+    if not edges[start]:
+      del edges[start]
+
+    while curr != start and curr in edges:
+      poly.append(curr)
+      nxt = edges[curr].pop()
+      if not edges[curr]:
+        del edges[curr]
+      curr = nxt
+
+    if len(poly) >= 3:
+      contours.append([(px / 2.0, py / 2.0) for px, py in poly])
+
+  return contours
+
+
+def _simplify_rdp(
+    points: list[tuple[float, float]], eps: float
+) -> list[tuple[float, float]]:
+  if len(points) < 3:
+    return points
+
+  def perp_dist(pt, a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    if dx == 0 and dy == 0:
+      return math.hypot(pt[0] - a[0], pt[1] - a[1])
+    t = ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / (dx * dx + dy * dy)
+    t = max(0.0, min(1.0, t))
+    proj_x = a[0] + t * dx
+    proj_y = a[1] + t * dy
+    return math.hypot(pt[0] - proj_x, pt[1] - proj_y)
+
+  max_d = 0.0
+  idx = 0
+  for i in range(1, len(points) - 1):
+    d = perp_dist(points[i], points[0], points[-1])
+    if d > max_d:
+      max_d = d
+      idx = i
+
+  if max_d > eps:
+    left = _simplify_rdp(points[: idx + 1], eps)
+    right = _simplify_rdp(points[idx:], eps)
+    return left[:-1] + right
+  return [points[0], points[-1]]
+
+
+def _simplify_closed_polygon(
+    poly: list[tuple[float, float]], eps: float
+) -> list[tuple[float, float]]:
+  if len(poly) <= 4:
+    return poly
+  far_idx = max(
+      range(1, len(poly)),
+      key=lambda i: (poly[i][0] - poly[0][0]) ** 2
+      + (poly[i][1] - poly[0][1]) ** 2,
+  )
+  part1 = _simplify_rdp(poly[: far_idx + 1], eps)
+  part2 = _simplify_rdp(poly[far_idx:] + [poly[0]], eps)
+  res = part1[:-1] + part2[:-1]
+  return res if len(res) >= 3 else poly
+
+
+def _chaikin_smooth(
+    poly: list[tuple[float, float]], iterations: int = 1
+) -> list[tuple[float, float]]:
+  pts = poly
+  for _ in range(iterations):
+    if len(pts) < 3:
+      break
+    new_pts = []
+    n = len(pts)
+    for i in range(n):
+      p0 = pts[i]
+      p1 = pts[(i + 1) % n]
+      dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+      if dist > 4.5:
+        new_pts.append(
+            (0.85 * p0[0] + 0.15 * p1[0], 0.85 * p0[1] + 0.15 * p1[1])
+        )
+        new_pts.append(
+            (0.15 * p0[0] + 0.85 * p1[0], 0.15 * p0[1] + 0.85 * p1[1])
+        )
+      else:
+        new_pts.append(
+            (0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1])
+        )
+        new_pts.append(
+            (0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1])
+        )
+    pts = new_pts
+  return pts
+
+
 def trace_contours_to_shapes(
-    img: Image.Image, grid_size: int, max_colors: int, canvas_target: int
+    img: Image.Image,
+    grid_size: int,
+    max_colors: int,
+    canvas_target: int,
+    smooth_level: float = 0.65,
 ) -> list:
   bbox = img.getbbox()
   if bbox:
     img = img.crop(bbox)
 
   small = Image.new("RGBA", (grid_size, grid_size), (0, 0, 0, 0))
-  scale_in = (grid_size * 0.96) / max(img.width, img.height)
+  scale_in = (grid_size * 0.94) / max(img.width, img.height)
   nw = max(1, int(img.width * scale_in))
   nh = max(1, int(img.height * scale_in))
-  resized = img.resize((nw, nh), Image.Resampling.NEAREST)
+  resized = img.resize((nw, nh), Image.Resampling.BICUBIC)
   ox = (grid_size - nw) // 2
   oy = (grid_size - nh) // 2
   small.paste(resized, (ox, oy))
+
+  alpha_smooth = small.getchannel("A").filter(
+      ImageFilter.GaussianBlur(radius=0.55)
+  )
+  a_pixels = alpha_smooth.load()
 
   rgb_quant = small.convert("RGB").quantize(
       colors=max_colors, method=Image.Quantize.MEDIANCUT
   )
   palette = rgb_quant.getpalette()
   q_pixels = rgb_quant.load()
-  a_pixels = small.getchannel("A").load()
 
-  color_rects: dict[int, list] = {}
+  color_counts: dict[int, int] = {}
   for y in range(grid_size):
-    x = 0
-    while x < grid_size:
-      if a_pixels[x, y] < 128:
-        x += 1
-        continue
-      c_idx = q_pixels[x, y]
-      x_start = x
-      while x < grid_size and a_pixels[x, y] >= 128 and q_pixels[x, y] == c_idx:
-        x += 1
-      color_rects.setdefault(c_idx, []).append((x_start, y, x - x_start, 1))
+    for x in range(grid_size):
+      if a_pixels[x, y] >= 120:
+        c = q_pixels[x, y]
+        color_counts[c] = color_counts.get(c, 0) + 1
 
-  merged_by_color: dict[int, list] = {}
-  for c_idx, rects in color_rects.items():
-    rects.sort(key=lambda r: (r[0], r[2], r[1]))
-    merged = []
-    for r in rects:
-      if (
-          merged
-          and merged[-1][0] == r[0]
-          and merged[-1][2] == r[2]
-          and merged[-1][1] + merged[-1][3] == r[1]
-      ):
-        prev = merged[-1]
-        merged[-1] = (prev[0], prev[1], prev[2], prev[3] + 1)
-      else:
-        merged.append(r)
-    merged_by_color[c_idx] = merged
+  sorted_colors = sorted(
+      color_counts.keys(), key=lambda c: color_counts[c], reverse=True
+  )
 
   pixel_step = canvas_target / grid_size
-  offset_canvas = (512 - canvas_target) / 2.0
+  offset_canvas = (512.0 - canvas_target) / 2.0
   shapes = []
 
-  for idx, (c_idx, rects) in enumerate(merged_by_color.items()):
+  for idx, c_idx in enumerate(sorted_colors):
+    mask = [
+        [
+            a_pixels[x, y] >= 120 and q_pixels[x, y] == c_idx
+            for x in range(grid_size)
+        ]
+        for y in range(grid_size)
+    ]
+    contours = _extract_contours(mask, grid_size, grid_size)
+    if not contours:
+      continue
+
     r = palette[c_idx * 3] / 255.0
     g = palette[c_idx * 3 + 1] / 255.0
     b = palette[c_idx * 3 + 2] / 255.0
 
     group_items = []
-    for rx, ry, rw, rh in rects:
-      w_px = round(rw * pixel_step + 0.35, 2)
-      h_px = round(rh * pixel_step + 0.35, 2)
-      cx = round(offset_canvas + (rx + rw / 2.0) * pixel_step, 2)
-      cy = round(offset_canvas + (ry + rh / 2.0) * pixel_step, 2)
+    for poly in contours:
+      simp = _simplify_closed_polygon(poly, eps=smooth_level)
+      smoothed = _chaikin_smooth(simp, iterations=1)
+      if len(smoothed) < 3:
+        continue
+
+      vertices = [
+          [
+              round(offset_canvas + px * pixel_step, 1),
+              round(offset_canvas + py * pixel_step, 1),
+          ]
+          for px, py in smoothed
+      ]
+      zeros = [[0, 0]] * len(vertices)
+
       group_items.append({
-          "ty": "rc",
+          "ty": "sh",
           "d": 1,
-          "s": {"a": 0, "k": [w_px, h_px]},
-          "p": {"a": 0, "k": [cx, cy]},
-          "r": {"a": 0, "k": 0},
-          "nm": "Rect",
+          "ks": {
+              "a": 0,
+              "k": {
+                  "i": zeros,
+                  "o": zeros,
+                  "v": vertices,
+                  "c": True,
+              },
+          },
+          "nm": "Path",
       })
+
+    if not group_items:
+      continue
 
     group_items.append({
         "ty": "fl",
@@ -220,74 +411,79 @@ def trace_contours_to_shapes(
 
 
 def make_tgs_keyframes(
-    points: list[tuple[int, list[float]]], linear: bool = False
-) -> dict:
-  dim = len(points[0][1])
-  if linear:
-    in_x = [0.0] * dim
-    in_y = [0.0] * dim
-    out_x = [1.0] * dim
-    out_y = [1.0] * dim
-  else:
-    in_x = [0.667] * dim
-    in_y = [1.0] * dim
-    out_x = [0.333] * dim
-    out_y = [0.0] * dim
+    points: list[tuple[int, list | float | int]], ease: bool = True
+) -> list[dict]:
+  """Builds Lottie keyframes compliant with Telegram TGS (rlottie) specification."""
+  kfs = []
+  in_tan = {"x": [0.42 if ease else 0.0], "y": [0.0]}
+  out_tan = {"x": [0.58 if ease else 1.0], "y": [1.0]}
 
-  k_list = []
-  for idx in range(len(points)):
-    t_curr, s_curr = points[idx]
+  for idx, (t, val) in enumerate(points):
+    s_val = val if isinstance(val, list) else [val]
     if idx < len(points) - 1:
-      _, s_next = points[idx + 1]
-      k_list.append({
-          "i": {"x": in_x, "y": in_y},
-          "o": {"x": out_x, "y": out_y},
-          "t": t_curr,
-          "s": s_curr,
-          "e": s_next,
+      nxt_val = points[idx + 1][1]
+      e_val = nxt_val if isinstance(nxt_val, list) else [nxt_val]
+      dim = len(s_val)
+      kfs.append({
+          "i": {"x": [in_tan["x"][0]] * dim, "y": [in_tan["y"][0]] * dim},
+          "o": {"x": [out_tan["x"][0]] * dim, "y": [out_tan["y"][0]] * dim},
+          "t": int(t),
+          "s": s_val,
+          "e": e_val,
       })
     else:
-      k_list.append({
-          "t": t_curr,
-          "s": s_curr,
+      kfs.append({
+          "t": int(t),
+          "s": s_val,
       })
-  return {"a": 1, "k": k_list}
+  return kfs
 
 
-def normalize_prop_for_tgs(prop: dict, default_val: list[float]) -> dict:
-  if not isinstance(prop, dict) or prop.get("a") != 1:
-    val = prop.get("k", default_val) if isinstance(prop, dict) else default_val
-    if isinstance(val, (int, float)):
-      val = [val]
-    return {"a": 0, "k": val if len(val) > 1 else val[0]}
-
-  raw_k = prop.get("k", [])
-  if not isinstance(raw_k, list) or len(raw_k) < 2:
-    return {"a": 0, "k": default_val if len(default_val) > 1 else default_val[0]}
-
-  points = []
-  for item in raw_k:
-    if not isinstance(item, dict) or "t" not in item or "s" not in item:
-      continue
-    s_val = item["s"]
-    if isinstance(s_val, (int, float)):
-      s_val = [s_val]
-    points.append((int(item["t"]), [float(v) for v in s_val]))
-
-  if len(points) < 2:
-    return {"a": 0, "k": default_val if len(default_val) > 1 else default_val[0]}
-
-  return make_tgs_keyframes(points, linear=False)
-
-
-def normalize_ks_for_tgs(ks_data: dict) -> dict:
-  return {
-      "o": normalize_prop_for_tgs(ks_data.get("o", {}), [100]),
-      "r": normalize_prop_for_tgs(ks_data.get("r", {}), [0]),
-      "p": normalize_prop_for_tgs(ks_data.get("p", {}), [256, 256, 0]),
-      "a": normalize_prop_for_tgs(ks_data.get("a", {}), [256, 256, 0]),
-      "s": normalize_prop_for_tgs(ks_data.get("s", {}), [100, 100, 100]),
+def normalize_ks_for_tgs(ks_raw: dict) -> dict:
+  """Ensures any Groq-generated ks object obeys strict Telegram TGS rules."""
+  defaults = {
+      "o": {"a": 0, "k": 100},
+      "r": {"a": 0, "k": 0},
+      "p": {"a": 0, "k": [256, 256, 0]},
+      "a": {"a": 0, "k": [256, 256, 0]},
+      "s": {"a": 0, "k": [100, 100, 100]},
   }
+  clean_ks = {}
+  for prop, default_val in defaults.items():
+    item = ks_raw.get(prop)
+    if not isinstance(item, dict) or "k" not in item:
+      clean_ks[prop] = default_val
+      continue
+    if item.get("a") == 1 and isinstance(item["k"], list) and len(item["k"]) >= 2:
+      pts = []
+      for kf in item["k"]:
+        if isinstance(kf, dict) and "t" in kf and "s" in kf:
+          val = kf["s"]
+          if prop in ("p", "a", "s") and isinstance(val, list):
+            if len(val) == 2:
+              val = [val[0], val[1], 0 if prop != "s" else 100]
+          elif prop in ("r", "o") and isinstance(val, (int, float)):
+            val = [val]
+          pts.append((int(kf["t"]), val))
+      if len(pts) >= 2:
+        pts.sort(key=lambda x: x[0])
+        if pts[0][0] != 0:
+          pts.insert(0, (0, pts[0][1]))
+        if pts[-1][0] != 120:
+          pts.append((120, pts[0][1]))
+        else:
+          pts[-1] = (120, pts[0][1])
+        clean_ks[prop] = {"a": 1, "k": make_tgs_keyframes(pts, ease=True)}
+      else:
+        clean_ks[prop] = default_val
+    else:
+      val = item["k"]
+      if prop in ("p", "a", "s") and isinstance(val, list) and len(val) == 2:
+        val = [val[0], val[1], 0 if prop != "s" else 100]
+      elif prop in ("r", "o") and isinstance(val, list) and len(val) == 1:
+        val = val[0]
+      clean_ks[prop] = {"a": 0, "k": val}
+  return clean_ks
 
 
 def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
@@ -302,156 +498,216 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
   }
 
   if "монет" in p or "разворот" in p:
-    base_ks["s"] = make_tgs_keyframes([
-        (0, [100, 100, 100]),
-        (30, [6, 100, 100]),
-        (60, [-100, 100, 100]),
-        (90, [-6, 100, 100]),
-        (120, [100, 100, 100]),
-    ], linear=True)
+    base_ks["s"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [100, 100, 100]),
+            (30, [6, 100, 100]),
+            (60, [-100, 100, 100]),
+            (90, [-6, 100, 100]),
+            (120, [100, 100, 100]),
+        ]),
+    }
     return base_ks, False
 
   if "сальто" in p or "кувырок" in p or "оборот" in p:
-    base_ks["p"] = make_tgs_keyframes([
-        (0, [256, 270, 0]),
-        (60, [256, 210, 0]),
-        (120, [256, 270, 0]),
-    ])
-    base_ks["r"] = make_tgs_keyframes([
-        (0, [0]),
-        (120, [360]),
-    ], linear=True)
+    base_ks["p"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [256, 270, 0]),
+            (60, [256, 205, 0]),
+            (120, [256, 270, 0]),
+        ]),
+    }
+    base_ks["r"] = {
+        "a": 1,
+        "k": make_tgs_keyframes(
+            [
+                (0, [0]),
+                (120, [360]),
+            ],
+            ease=False,
+        ),
+    }
     return base_ks, True
 
   if "хихик" in p or "сме" in p or "весел" in p:
-    base_ks["p"] = make_tgs_keyframes([
-        (0, [256, 256, 0]),
-        (20, [256, 236, 0]),
-        (40, [256, 256, 0]),
-        (60, [256, 236, 0]),
-        (80, [256, 256, 0]),
-        (100, [256, 236, 0]),
-        (120, [256, 256, 0]),
-    ])
-    base_ks["r"] = make_tgs_keyframes([
-        (0, [0]),
-        (30, [-10]),
-        (90, [10]),
-        (120, [0]),
-    ])
+    base_ks["p"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [256, 256, 0]),
+            (20, [256, 234, 0]),
+            (40, [256, 256, 0]),
+            (60, [256, 234, 0]),
+            (80, [256, 256, 0]),
+            (100, [256, 234, 0]),
+            (120, [256, 256, 0]),
+        ]),
+    }
+    base_ks["r"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [0]),
+            (30, [-10]),
+            (90, [10]),
+            (120, [0]),
+        ]),
+    }
     return base_ks, True
 
   if "прыг" in p or "раду" in p or "желе" in p or "мяч" in p:
-    base_ks["p"] = make_tgs_keyframes([
-        (0, [256, 276, 0]),
-        (30, [256, 210, 0]),
-        (60, [256, 276, 0]),
-        (90, [256, 210, 0]),
-        (120, [256, 276, 0]),
-    ])
-    base_ks["s"] = make_tgs_keyframes([
-        (0, [112, 86, 100]),
-        (30, [90, 112, 100]),
-        (60, [112, 86, 100]),
-        (90, [90, 112, 100]),
-        (120, [112, 86, 100]),
-    ])
+    base_ks["p"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [256, 278, 0]),
+            (30, [256, 206, 0]),
+            (60, [256, 278, 0]),
+            (90, [256, 206, 0]),
+            (120, [256, 278, 0]),
+        ]),
+    }
+    base_ks["s"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [114, 84, 100]),
+            (30, [88, 114, 100]),
+            (60, [114, 84, 100]),
+            (90, [88, 114, 100]),
+            (120, [114, 84, 100]),
+        ]),
+    }
     return base_ks, True
 
   if "зл" in p or "дрож" in p or "вибр" in p or "тряс" in p:
-    pts = []
+    frames_p = []
     for t in range(0, 121, 10):
-      dx = 0 if t in (0, 120) else (10 if (t // 10) % 2 == 1 else -10)
-      pts.append((t, [256 + dx, 256, 0]))
-    base_ks["p"] = make_tgs_keyframes(pts, linear=True)
-    base_ks["s"] = {"a": 0, "k": [104, 104, 100]}
+      dx = 0 if t in (0, 120) else (12 if (t // 10) % 2 == 1 else -12)
+      frames_p.append((t, [256 + dx, 256, 0]))
+    base_ks["p"] = {"a": 1, "k": make_tgs_keyframes(frames_p, ease=False)}
+    base_ks["s"] = {"a": 0, "k": [105, 105, 100]}
     return base_ks, False
 
   if "груст" in p or "вздох" in p or "устал" in p:
-    base_ks["p"] = make_tgs_keyframes([
-        (0, [256, 250, 0]),
-        (65, [256, 278, 0]),
-        (120, [256, 250, 0]),
-    ])
-    base_ks["s"] = make_tgs_keyframes([
-        (0, [100, 100, 100]),
-        (65, [106, 90, 100]),
-        (120, [100, 100, 100]),
-    ])
+    base_ks["p"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [256, 248, 0]),
+            (65, [256, 280, 0]),
+            (120, [256, 248, 0]),
+        ]),
+    }
+    base_ks["s"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [100, 100, 100]),
+            (65, [108, 88, 100]),
+            (120, [100, 100, 100]),
+        ]),
+    }
     return base_ks, False
 
   if "испуг" in p or "шок" in p or "отскок" in p:
-    base_ks["p"] = make_tgs_keyframes([
-        (0, [256, 266, 0]),
-        (15, [256, 218, 0]),
-        (80, [256, 222, 0]),
-        (120, [256, 266, 0]),
-    ])
-    base_ks["s"] = make_tgs_keyframes([
-        (0, [100, 100, 100]),
-        (15, [88, 114, 100]),
-        (80, [92, 108, 100]),
-        (120, [100, 100, 100]),
-    ])
+    base_ks["p"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [256, 268, 0]),
+            (15, [256, 214, 0]),
+            (80, [256, 220, 0]),
+            (120, [256, 268, 0]),
+        ]),
+    }
+    base_ks["s"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [100, 100, 100]),
+            (15, [86, 116, 100]),
+            (80, [90, 110, 100]),
+            (120, [100, 100, 100]),
+        ]),
+    }
     return base_ks, True
 
   if "сердц" in p or "пульс" in p:
-    base_ks["s"] = make_tgs_keyframes([
-        (0, [94, 94, 100]),
-        (15, [108, 108, 100]),
-        (30, [96, 96, 100]),
-        (45, [106, 106, 100]),
-        (70, [94, 94, 100]),
-        (120, [94, 94, 100]),
-    ])
+    base_ks["s"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [92, 92, 100]),
+            (15, [110, 110, 100]),
+            (30, [95, 95, 100]),
+            (45, [108, 108, 100]),
+            (70, [92, 92, 100]),
+            (120, [92, 92, 100]),
+        ]),
+    }
     return base_ks, False
 
   if "появл" in p or "исчез" in p or "fade" in p:
-    base_ks["o"] = make_tgs_keyframes([
-        (0, [10]),
-        (50, [100]),
-        (90, [100]),
-        (120, [10]),
-    ])
-    base_ks["s"] = make_tgs_keyframes([
-        (0, [85, 85, 100]),
-        (50, [100, 100, 100]),
-        (120, [85, 85, 100]),
-    ])
+    base_ks["o"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [10]),
+            (50, [100]),
+            (90, [100]),
+            (120, [10]),
+        ]),
+    }
+    base_ks["s"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [84, 84, 100]),
+            (50, [100, 100, 100]),
+            (120, [84, 84, 100]),
+        ]),
+    }
     return base_ks, False
 
   if "неон" in p or "мига" in p or "мерц" in p:
-    base_ks["o"] = make_tgs_keyframes([
-        (0, [100]),
-        (20, [30]),
-        (40, [100]),
-        (60, [25]),
-        (80, [100]),
-        (120, [100]),
-    ], linear=True)
+    base_ks["o"] = {
+        "a": 1,
+        "k": make_tgs_keyframes(
+            [
+                (0, [100]),
+                (20, [25]),
+                (40, [100]),
+                (60, [20]),
+                (80, [100]),
+                (120, [100]),
+            ],
+            ease=False,
+        ),
+    }
     return base_ks, False
 
   if "маятник" in p or "неваляш" in p or "кача" in p:
     base_ks["a"] = {"a": 0, "k": [256, 460, 0]}
     base_ks["p"] = {"a": 0, "k": [256, 460, 0]}
-    base_ks["r"] = make_tgs_keyframes([
-        (0, [0]),
-        (30, [-16]),
-        (90, [16]),
-        (120, [0]),
-    ])
+    base_ks["r"] = {
+        "a": 1,
+        "k": make_tgs_keyframes([
+            (0, [0]),
+            (30, [-16]),
+            (90, [16]),
+            (120, [0]),
+        ]),
+    }
     return base_ks, True
 
-  base_ks["p"] = make_tgs_keyframes([
-      (0, [256, 266, 0]),
-      (60, [256, 244, 0]),
-      (120, [256, 266, 0]),
-  ])
-  base_ks["r"] = make_tgs_keyframes([
-      (0, [-4]),
-      (60, [4]),
-      (120, [-4]),
-  ])
+  base_ks["p"] = {
+      "a": 1,
+      "k": make_tgs_keyframes([
+          (0, [256, 268, 0]),
+          (60, [256, 240, 0]),
+          (120, [256, 268, 0]),
+      ]),
+  }
+  base_ks["r"] = {
+      "a": 1,
+      "k": make_tgs_keyframes([
+          (0, [-5]),
+          (60, [5]),
+          (120, [-5]),
+      ]),
+  }
   return base_ks, False
 
 
@@ -493,17 +749,17 @@ def build_valid_tgs_bytes(
   canvas_target = 440 if wide_motion else 492
 
   configs = [
-      (64, 24),
-      (56, 20),
-      (48, 16),
-      (40, 12),
-      (32, 8),
+      (160, 24, 0.55),
+      (136, 20, 0.65),
+      (112, 16, 0.75),
+      (92, 12, 0.85),
+      (72, 8, 0.95),
   ]
 
   last_tgs = b""
-  for grid_size, max_colors in configs:
+  for grid_size, max_colors, smooth_lvl in configs:
     shapes = trace_contours_to_shapes(
-        clean_img, grid_size, max_colors, canvas_target
+        clean_img, grid_size, max_colors, canvas_target, smooth_level=smooth_lvl
     )
     lottie_doc = {
         "v": "5.5.2",
@@ -512,7 +768,7 @@ def build_valid_tgs_bytes(
         "op": 120,
         "w": 512,
         "h": 512,
-        "nm": "Emoji512",
+        "nm": "Sticker512",
         "ddd": 0,
         "tgs": 1,
         "assets": [],
@@ -528,6 +784,7 @@ def build_valid_tgs_bytes(
             "ip": 0,
             "op": 120,
             "st": 0,
+            "bm": 0,
         }],
     }
     raw_json = json.dumps(lottie_doc, separators=(",", ":")).encode("utf-8")
@@ -543,7 +800,7 @@ async def process_and_send(
 ):
   status = await bot.send_message(
       chat_id,
-      f"⏳ Собираю векторный .tgs 512×512: <b>{title}</b>...",
+      f"⏳ Собираю плавный векторный .tgs 512×512: <b>{title}</b>...",
       parse_mode="HTML",
   )
   try:
