@@ -223,7 +223,7 @@ def _subpixel_marching_squares(grid: list[list[float]], level: float = 0.5) -> l
     return loops
 
 
-def _signed_area(pts: list[tuple[float, float]]) -> float:
+def _poly_signed_area(pts: list[tuple[float, float]]) -> float:
     area = 0.0
     n = len(pts)
     for i in range(n):
@@ -246,29 +246,25 @@ def _point_in_poly(pt: tuple[float, float], poly: list[tuple[float, float]]) -> 
 
 
 def _orient_loops_for_holes(loops: list[list[tuple[float, float]]]) -> list[list[tuple[float, float]]]:
+    """Ensures outer contours and inner holes have opposite winding orders for clean cutouts."""
     if not loops:
         return []
-    prepared = []
-    for lp in loops:
-        area = _signed_area(lp)
-        if abs(area) < 0.25:
-            continue
-        prepared.append((abs(area), area, lp))
-
-    prepared.sort(key=lambda item: item[0], reverse=True)
-    result = []
-    for i, (_, area, lp) in enumerate(prepared):
+    oriented = []
+    for i, lp in enumerate(loops):
         test_pt = lp[0]
         depth = 0
-        for j in range(i):
-            if _point_in_poly(test_pt, prepared[j][2]):
-                depth += 1
-        want_cw = (depth % 2 == 0)
-        is_cw = area > 0
-        if want_cw != is_cw:
-            lp = list(reversed(lp))
-        result.append(lp)
-    return result
+        for j, other in enumerate(loops):
+            if i == j:
+                continue
+            if abs(_poly_signed_area(other)) > abs(_poly_signed_area(lp)):
+                if _point_in_poly(test_pt, other):
+                    depth += 1
+        area = _poly_signed_area(lp)
+        if depth % 2 == 0:
+            oriented.append(lp if area > 0 else list(reversed(lp)))
+        else:
+            oriented.append(lp if area < 0 else list(reversed(lp)))
+    return oriented
 
 
 def _rdp(points: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
@@ -354,7 +350,7 @@ def _points_to_bezier_shape(
         cos_angle = max(-1.0, min(1.0, cos_angle))
         angle_deg = math.degrees(math.acos(cos_angle))
 
-        if angle_deg < 128.0:
+        if angle_deg < 132.0:
             in_tangents.append([0.0, 0.0])
             out_tangents.append([0.0, 0.0])
         else:
@@ -387,56 +383,8 @@ def _points_to_bezier_shape(
     }
 
 
-def _build_shape_group(
-    loops: list[list[tuple[float, float]]],
-    rgb_tuple: tuple[int, int, int],
-    scale_out: float,
-    offset_canvas: float,
-    rdp_eps: float,
-    name: str,
-    ix: int,
-) -> dict | None:
-    oriented = _orient_loops_for_holes(loops)
-    items = []
-    for lp in oriented:
-        simp = _simplify_closed_loop(lp, rdp_eps)
-        if len(simp) >= 3:
-            items.append(
-                _points_to_bezier_shape(simp, scale_out, scale_out, offset_canvas, offset_canvas)
-            )
-
-    if not items:
-        return None
-
-    r = rgb_tuple[0] / 255.0
-    g = rgb_tuple[1] / 255.0
-    b = rgb_tuple[2] / 255.0
-
-    items.append({
-        "ty": "fl",
-        "c": {"a": 0, "k": [round(r, 3), round(g, 3), round(b, 3), 1]},
-        "o": {"a": 0, "k": 100},
-        "r": 2,
-        "nm": "Fill",
-    })
-    items.append({
-        "ty": "tr",
-        "p": {"a": 0, "k": [0, 0]},
-        "a": {"a": 0, "k": [0, 0]},
-        "s": {"a": 0, "k": [100, 100]},
-        "r": {"a": 0, "k": 0},
-        "o": {"a": 0, "k": 100},
-        "nm": "Transform",
-    })
-
-    return {
-        "ty": "gr",
-        "it": items,
-        "nm": name,
-        "np": len(items),
-        "cix": 2,
-        "ix": ix,
-    }
+def _color_dist_sq(c1: tuple[int, int, int], c2: tuple[int, int, int]) -> int:
+    return (c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2
 
 
 def trace_contours_to_shapes(
@@ -452,114 +400,219 @@ def trace_contours_to_shapes(
     nw = max(4, int(round(img.width * scale_in)))
     nh = max(4, int(round(img.height * scale_in)))
 
-    resized = img.resize((nw, nh), Image.Resampling.BILINEAR)
-    work = Image.new("RGBA", (grid_size, grid_size), (0, 0, 0, 0))
+    rgb_src = img.convert("RGB").resize((nw, nh), Image.Resampling.BILINEAR)
+    alpha_src = img.getchannel("A").resize((nw, nh), Image.Resampling.BILINEAR)
+
+    work_rgb = Image.new("RGB", (grid_size, grid_size), (255, 255, 255))
+    work_alpha = Image.new("L", (grid_size, grid_size), 0)
     px_off = (grid_size - nw) // 2
     py_off = (grid_size - nh) // 2
-    work.paste(resized, (px_off, py_off))
+    work_rgb.paste(rgb_src, (px_off, py_off))
+    work_alpha.paste(alpha_src, (px_off, py_off))
 
-    w_px = work.load()
+    smooth_alpha = work_alpha.filter(ImageFilter.GaussianBlur(radius=0.35))
+    a_px = smooth_alpha.load()
 
-    # Extract pure opaque pixels to build a clean palette WITHOUT dark anti-aliasing fringes
-    opaque_pixels = []
+    solid_pixels = []
+    rgb_px = work_rgb.load()
     for y in range(grid_size):
         for x in range(grid_size):
-            r, g, b, a = w_px[x, y]
-            if a >= 180:
-                opaque_pixels.append((r, g, b))
+            if a_px[x, y] >= 215:
+                solid_pixels.append(rgb_px[x, y])
 
-    if not opaque_pixels:
+    if not solid_pixels:
         for y in range(grid_size):
             for x in range(grid_size):
-                r, g, b, a = w_px[x, y]
-                if a >= 80:
-                    opaque_pixels.append((r, g, b))
+                if a_px[x, y] >= 120:
+                    solid_pixels.append(rgb_px[x, y])
 
-    if not opaque_pixels:
+    if not solid_pixels:
         return []
 
-    sample_img = Image.new("RGB", (len(opaque_pixels), 1))
-    sample_img.putdata(opaque_pixels)
-    quant_pal_img = sample_img.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT)
-    raw_pal = quant_pal_img.getpalette()
-    num_pal_colors = len(raw_pal) // 3
+    sample_img = Image.new("RGB", (len(solid_pixels), 1))
+    sample_img.putdata(solid_pixels)
+    quant_sample = sample_img.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT)
+    raw_palette = quant_sample.getpalette() or []
 
     palette_colors: list[tuple[int, int, int]] = []
-    for i in range(min(max_colors, num_pal_colors)):
-        palette_colors.append((raw_pal[i * 3], raw_pal[i * 3 + 1], raw_pal[i * 3 + 2]))
+    used_indices = set(quant_sample.getdata())
+    for idx in used_indices:
+        rgb_tuple = (raw_palette[idx * 3], raw_palette[idx * 3 + 1], raw_palette[idx * 3 + 2])
+        if not any(_color_dist_sq(rgb_tuple, existing) < 420 for existing in palette_colors):
+            palette_colors.append(rgb_tuple)
 
-    # Assign every visible pixel (a >= 115) to the nearest palette color
-    label_map = [[-1] * grid_size for _ in range(grid_size)]
-    color_counts: dict[int, int] = {}
+    if not palette_colors:
+        return []
+
+    label_grid = [[-1] * grid_size for _ in range(grid_size)]
+    color_counts = [0] * len(palette_colors)
 
     for y in range(grid_size):
         for x in range(grid_size):
-            r, g, b, a = w_px[x, y]
-            if a < 115:
-                continue
-            best_idx = 0
-            best_dist = 10**9
-            for idx, (pr, pg, pb) in enumerate(palette_colors):
-                d = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2
-                if d < best_dist:
-                    best_dist = d
-                    best_idx = idx
-            label_map[y][x] = best_idx
-            color_counts[best_idx] = color_counts.get(best_idx, 0) + 1
+            if a_px[x, y] >= 125:
+                px = rgb_px[x, y]
+                best_i = 0
+                best_d = _color_dist_sq(px, palette_colors[0])
+                for i in range(1, len(palette_colors)):
+                    d = _color_dist_sq(px, palette_colors[i])
+                    if d < best_d:
+                        best_d = d
+                        best_i = i
+                label_grid[y][x] = best_i
+                color_counts[best_i] += 1
 
-    if not color_counts:
+    total_opaque = sum(color_counts)
+    if total_opaque == 0:
         return []
 
-    sorted_colors = sorted(color_counts.items(), key=lambda item: item[1], reverse=True)
+    sorted_color_indices = sorted(
+        range(len(palette_colors)),
+        key=lambda i: color_counts[i],
+        reverse=True,
+    )
 
     scale_out = canvas_target / grid_size
     offset_canvas = (512.0 - canvas_target) / 2.0
+    min_pixels = max(6, int(total_opaque * 0.004))
 
-    # In Lottie 'shapes' array, index 0 renders ON TOP of index 1, index 2, etc.!
-    # Smallest details go first (on top), largest base goes last (bottom).
     shapes = []
-    ix_counter = 1
+    layer_ix = 1
 
-    for c_idx, count in reversed(sorted_colors):
-        if count < 2:
+    # Add a full silhouette base layer under all colors so internal seams between adjacent colors never show gaps
+    full_alpha_grid = [
+        [a_px[x, y] / 255.0 for x in range(grid_size)]
+        for y in range(grid_size)
+    ]
+    base_loops = _subpixel_marching_squares(full_alpha_grid, level=0.49)
+    if base_loops:
+        oriented_base = _orient_loops_for_holes(base_loops)
+        base_items = []
+        for lp in oriented_base:
+            if abs(_poly_signed_area(lp)) < 2.5:
+                continue
+            simp = _simplify_closed_loop(lp, rdp_eps)
+            if len(simp) >= 3:
+                base_items.append(
+                    _points_to_bezier_shape(simp, scale_out, scale_out, offset_canvas, offset_canvas)
+                )
+        if base_items:
+            dom_c = palette_colors[sorted_color_indices[0]]
+            base_items.append({"ty": "mm", "mm": 1, "nm": "MergePaths"})
+            base_items.append({
+                "ty": "fl",
+                "c": {"a": 0, "k": [round(dom_c[0] / 255.0, 3), round(dom_c[1] / 255.0, 3), round(dom_c[2] / 255.0, 3), 1]},
+                "o": {"a": 0, "k": 100},
+                "r": 2,
+                "nm": "Fill",
+            })
+            base_items.append({
+                "ty": "tr",
+                "p": {"a": 0, "k": [0, 0]},
+                "a": {"a": 0, "k": [0, 0]},
+                "s": {"a": 0, "k": [100, 100]},
+                "r": {"a": 0, "k": 0},
+                "o": {"a": 0, "k": 100},
+                "nm": "Transform",
+            })
+            shapes.append({
+                "ty": "gr",
+                "it": base_items,
+                "nm": "BaseSeal",
+                "np": len(base_items),
+                "cix": 2,
+                "ix": layer_ix,
+            })
+            layer_ix += 1
+
+    for c_idx in sorted_color_indices:
+        if color_counts[c_idx] < min_pixels:
             continue
+
         mask_img = Image.new("L", (grid_size, grid_size), 0)
         m_px = mask_img.load()
         for y in range(grid_size):
             for x in range(grid_size):
-                if label_map[y][x] == c_idx:
+                if label_grid[y][x] == c_idx:
                     m_px[x, y] = 255
 
-        smooth_mask = mask_img.filter(ImageFilter.GaussianBlur(radius=0.45))
+        # Slight 3x3 max filter dilates color boundaries by 0.5px so neighboring colors overlap seamlessly without gaps
+        dilated_mask = mask_img.filter(ImageFilter.MaxFilter(size=3))
+        # Clip dilated color mask strictly to the outer alpha silhouette so outer edges stay razor-sharp
+        clipped_mask = Image.new("L", (grid_size, grid_size), 0)
+        cm_px = clipped_mask.load()
+        dm_px = dilated_mask.load()
+        for y in range(grid_size):
+            for x in range(grid_size):
+                if a_px[x, y] >= 125 and dm_px[x, y] > 0:
+                    cm_px[x, y] = 255
+
+        smooth_mask = clipped_mask.filter(ImageFilter.GaussianBlur(radius=0.3))
         sm_px = smooth_mask.load()
         c_grid = [
             [sm_px[x, y] / 255.0 for x in range(grid_size)]
             for y in range(grid_size)
         ]
 
-        c_loops = _subpixel_marching_squares(c_grid, level=0.46)
-        grp = _build_shape_group(
-            c_loops,
-            palette_colors[c_idx],
-            scale_out,
-            offset_canvas,
-            rdp_eps,
-            f"ColorLayer_{ix_counter}",
-            ix_counter,
-        )
-        if grp:
-            shapes.append(grp)
-            ix_counter += 1
+        raw_loops = _subpixel_marching_squares(c_grid, level=0.48)
+        if not raw_loops:
+            continue
 
+        oriented_loops = _orient_loops_for_holes(raw_loops)
+        c_items = []
+        for lp in oriented_loops:
+            if abs(_poly_signed_area(lp)) < 2.5:
+                continue
+            simp = _simplify_closed_loop(lp, rdp_eps)
+            if len(simp) >= 3:
+                c_items.append(
+                    _points_to_bezier_shape(simp, scale_out, scale_out, offset_canvas, offset_canvas)
+                )
+
+        if not c_items:
+            continue
+
+        r_val, g_val, b_val = palette_colors[c_idx]
+        r = r_val / 255.0
+        g = g_val / 255.0
+        b = b_val / 255.0
+
+        c_items.append({
+            "ty": "mm",
+            "mm": 1,
+            "nm": "MergePaths",
+        })
+        c_items.append({
+            "ty": "fl",
+            "c": {"a": 0, "k": [round(r, 3), round(g, 3), round(b, 3), 1]},
+            "o": {"a": 0, "k": 100},
+            "r": 2,
+            "nm": "Fill",
+        })
+        c_items.append({
+            "ty": "tr",
+            "p": {"a": 0, "k": [0, 0]},
+            "a": {"a": 0, "k": [0, 0]},
+            "s": {"a": 0, "k": [100, 100]},
+            "r": {"a": 0, "k": 0},
+            "o": {"a": 0, "k": 100},
+            "nm": "Transform",
+        })
+        shapes.append({
+            "ty": "gr",
+            "it": c_items,
+            "nm": f"ColorLayer_{layer_ix}",
+            "np": len(c_items),
+            "cix": 2,
+            "ix": layer_ix,
+        })
+        layer_ix += 1
+
+    shapes.reverse()
     return shapes
 
 
 def make_tgs_keyframes(frames: list[tuple[int, list]], ease: bool = True) -> dict:
-    """
-    Builds smooth Telegram TGS keyframes with proper cubic-bezier easing.
-    In Lottie, 'o' is the OUTGOING tangent from the current keyframe,
-    and 'i' is the INCOMING tangent into the NEXT keyframe.
-    """
+    """Builds smooth Telegram TGS keyframes with proper outgoing 'o' and incoming 'i' tangents."""
     kfs = []
     for idx in range(len(frames) - 1):
         t_curr, s_curr = frames[idx]
@@ -575,8 +628,8 @@ def make_tgs_keyframes(frames: list[tuple[int, list]], ease: bool = True) -> dic
             "t": t_curr,
             "s": s_curr,
             "e": s_next,
-            "o": o_val,
             "i": i_val,
+            "o": o_val,
         })
     last_t, last_s = frames[-1]
     kfs.append({"t": last_t, "s": last_s})
@@ -647,11 +700,11 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
             (0, [256, 270, 0]),
             (60, [256, 210, 0]),
             (120, [256, 270, 0]),
-        ], ease=True)
+        ])
         base_ks["r"] = make_tgs_keyframes([
             (0, [0]),
             (120, [360]),
-        ], ease=True)
+        ], ease=False)
         return base_ks, True
 
     if "хихик" in p or "сме" in p or "весел" in p:
@@ -663,30 +716,30 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
             (80, [256, 256, 0]),
             (100, [256, 238, 0]),
             (120, [256, 256, 0]),
-        ], ease=True)
+        ])
         base_ks["r"] = make_tgs_keyframes([
             (0, [0]),
             (30, [-8]),
             (90, [8]),
             (120, [0]),
-        ], ease=True)
+        ])
         return base_ks, True
 
     if "прыг" in p or "раду" in p or "желе" in p or "мяч" in p:
         base_ks["p"] = make_tgs_keyframes([
             (0, [256, 276, 0]),
-            (30, [256, 212, 0]),
+            (30, [256, 214, 0]),
             (60, [256, 276, 0]),
-            (90, [256, 212, 0]),
+            (90, [256, 214, 0]),
             (120, [256, 276, 0]),
-        ], ease=True)
+        ])
         base_ks["s"] = make_tgs_keyframes([
-            (0, [112, 86, 100]),
-            (30, [90, 112, 100]),
-            (60, [112, 86, 100]),
-            (90, [90, 112, 100]),
-            (120, [112, 86, 100]),
-        ], ease=True)
+            (0, [110, 88, 100]),
+            (30, [92, 110, 100]),
+            (60, [110, 88, 100]),
+            (90, [92, 110, 100]),
+            (120, [110, 88, 100]),
+        ])
         return base_ks, True
 
     if "зл" in p or "дрож" in p or "вибр" in p or "тряс" in p:
@@ -694,36 +747,36 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
         for t in range(0, 121, 10):
             dx = 0 if t in (0, 120) else (8 if (t // 10) % 2 == 1 else -8)
             frames_p.append((t, [256 + dx, 256, 0]))
-        base_ks["p"] = make_tgs_keyframes(frames_p, ease=True)
+        base_ks["p"] = make_tgs_keyframes(frames_p, ease=False)
         base_ks["s"] = {"a": 0, "k": [104, 104, 100]}
         return base_ks, False
 
     if "груст" in p or "вздох" in p or "устал" in p:
         base_ks["p"] = make_tgs_keyframes([
             (0, [256, 250, 0]),
-            (65, [256, 278, 0]),
+            (65, [256, 276, 0]),
             (120, [256, 250, 0]),
-        ], ease=True)
+        ])
         base_ks["s"] = make_tgs_keyframes([
             (0, [100, 100, 100]),
-            (65, [106, 90, 100]),
+            (65, [105, 92, 100]),
             (120, [100, 100, 100]),
-        ], ease=True)
+        ])
         return base_ks, False
 
     if "испуг" in p or "шок" in p or "отскок" in p:
         base_ks["p"] = make_tgs_keyframes([
             (0, [256, 266, 0]),
-            (18, [256, 220, 0]),
-            (85, [256, 224, 0]),
+            (18, [256, 222, 0]),
+            (80, [256, 226, 0]),
             (120, [256, 266, 0]),
-        ], ease=True)
+        ])
         base_ks["s"] = make_tgs_keyframes([
             (0, [100, 100, 100]),
             (18, [90, 112, 100]),
-            (85, [94, 106, 100]),
+            (80, [94, 106, 100]),
             (120, [100, 100, 100]),
-        ], ease=True)
+        ])
         return base_ks, True
 
     if "сердц" in p or "пульс" in p:
@@ -732,9 +785,9 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
             (16, [108, 108, 100]),
             (32, [96, 96, 100]),
             (48, [106, 106, 100]),
-            (75, [94, 94, 100]),
+            (72, [94, 94, 100]),
             (120, [94, 94, 100]),
-        ], ease=True)
+        ])
         return base_ks, False
 
     if "появл" in p or "исчез" in p or "fade" in p:
@@ -743,12 +796,12 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
             (50, [100]),
             (90, [100]),
             (120, [10]),
-        ], ease=True)
+        ])
         base_ks["s"] = make_tgs_keyframes([
             (0, [86, 86, 100]),
             (50, [100, 100, 100]),
             (120, [86, 86, 100]),
-        ], ease=True)
+        ])
         return base_ks, False
 
     if "неон" in p or "мига" in p or "мерц" in p:
@@ -763,26 +816,26 @@ def get_builtin_ks(prompt: str) -> tuple[dict, bool]:
         return base_ks, False
 
     if "маятник" in p or "неваляш" in p or "кача" in p:
-        base_ks["a"] = {"a": 0, "k": [256, 440, 0]}
-        base_ks["p"] = {"a": 0, "k": [256, 440, 0]}
+        base_ks["a"] = {"a": 0, "k": [256, 460, 0]}
+        base_ks["p"] = {"a": 0, "k": [256, 460, 0]}
         base_ks["r"] = make_tgs_keyframes([
             (0, [0]),
             (30, [-14]),
             (90, [14]),
             (120, [0]),
-        ], ease=True)
+        ])
         return base_ks, True
 
     base_ks["p"] = make_tgs_keyframes([
         (0, [256, 266, 0]),
-        (60, [256, 244, 0]),
+        (60, [256, 246, 0]),
         (120, [256, 266, 0]),
-    ], ease=True)
+    ])
     base_ks["r"] = make_tgs_keyframes([
         (0, [-4]),
         (60, [4]),
         (120, [-4]),
-    ], ease=True)
+    ])
     return base_ks, False
 
 
@@ -824,11 +877,11 @@ def build_valid_tgs_bytes(
     canvas_target = 440 if wide_motion else 492
 
     configs = [
-        (200, 14, 0.42),
-        (170, 12, 0.52),
-        (144, 10, 0.65),
-        (120, 8, 0.80),
-        (96, 6, 0.95),
+        (220, 14, 0.38),
+        (190, 12, 0.45),
+        (160, 10, 0.55),
+        (130, 8, 0.65),
+        (104, 6, 0.80),
     ]
 
     last_tgs = b""
@@ -875,7 +928,7 @@ async def process_and_send(
 ):
     status = await bot.send_message(
         chat_id,
-        f"⏳ Собираю сглаженный векторный .tgs 512×512: <b>{title}</b>...",
+        f"⏳ Собираю плавный векторный .tgs 512×512: <b>{title}</b>...",
         parse_mode="HTML",
     )
     try:
@@ -919,7 +972,7 @@ async def process_and_send(
 async def cmd_start(message: types.Message):
     await message.answer(
         "👋 Привет! Отправь мне любую картинку (фото или файлом).\n\n"
-        "Я вырежу однотонный фон, переведу её в сглаженный вектор 512×512 и покажу меню с 12 готовыми 2D-анимациями "
+        "Я вырежу однотонный фон, переведу её в плавный вектор 512×512 с сохранением всех цветов, стыков и вырезов и покажу меню с 12 готовыми 2D-анимациями "
         "— или ты сможешь написать своё движение текстом!"
     )
 
