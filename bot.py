@@ -51,85 +51,87 @@ if env_users:
 ALLOWED_USERS = DEFAULT_ALLOWED
 USER_IMAGES = {}
 
-# Категория 1: Обычные эффекты (голубая маркировка 🔵)
 STANDARD_EFFECTS = [
-    ("pulse", "🔵 Пульс"),
-    ("bounce", "🔵 Прыжок"),
-    ("spin", "🔵 Вращение"),
-    ("shake", "🔵 Тряска"),
-    ("float", "🔵 Парение"),
-    ("jelly", "🔵 Желе"),
-    ("pendulum", "🔵 Маятник"),
-    ("heartbeat", "🔵 Сердцебиение"),
-    ("wobble", "🔵 Покачивание"),
-    ("zoom_in", "🔵 Наезд"),
-    ("zoom_out", "🔵 Отдаление"),
-    ("swing", "🔵 Качели"),
-    ("tada", "🔵 Та-дам!"),
-    ("rubber", "🔵 Резинка"),
-    ("jello_h", "🔵 Волна по X"),
-    ("jello_v", "🔵 Волна по Y"),
-    ("flip_h", "🔵 Отражение X"),
-    ("flip_v", "🔵 Отражение Y"),
-    ("pop", "🔵 Всплытие"),
-    ("drop", "🔵 Падение"),
-    ("rise", "🔵 Взлёт"),
-    ("slide_l", "🔵 Выезд слева"),
-    ("slide_r", "🔵 Выезд справа"),
-    ("spin_pulse", "🔵 Вихрь-пульс"),
-    ("twist", "🔵 Скручивание"),
-    ("dance", "🔵 Танец"),
-    ("vibrate", "🔵 Вибрация"),
-    ("glitch", "🔵 Глитч"),
-    ("blink", "🔵 Мерцание"),
-    ("fade_pulse", "🔵 Призрак"),
-    ("breathe", "🔵 Дыхание"),
-    ("nod", "🔵 Кивок"),
-    ("headshake", "🔵 Нет-нет"),
-    ("hop", "🔵 Подскок"),
-    ("roll", "🔵 Перекат"),
-    ("orbit", "🔵 Орбита"),
-    ("figure8", "🔵 Восьмёрка"),
-    ("zigzag", "🔵 Зигзаг"),
-    ("spiral", "🔵 Спираль"),
-    ("spring", "🔵 Пружина"),
-    ("squash", "🔵 Сплющивание"),
-    ("stretch", "🔵 Вытягивание"),
-    ("tilt_l", "🔵 Наклон влево"),
-    ("tilt_r", "🔵 Наклон вправо"),
-    ("drunk", "🔵 Шатание"),
-    ("alarm", "🔵 Будильник"),
-    ("rocket", "🔵 Ракета"),
-    ("ufo", "🔵 НЛО"),
-    ("phantom", "🔵 Растворение"),
-    ("party", "🔵 Вечеринка"),
+    ("pulse", "💓 Пульс"),
+    ("bounce", "🏀 Прыжок"),
+    ("spin", "🌀 Вращение"),
+    ("shake", "🫨 Тряска"),
+    ("float", "🎈 Парение"),
+    ("jelly", "🍮 Желе"),
+    ("pendulum", "🔔 Маятник"),
+    ("heartbeat", "❤️ Сердцебиение"),
+    ("wobble", "🥴 Покачивание"),
+    ("zoom_in", "🔍 Наезд"),
+    ("zoom_out", "🔭 Отдаление"),
+    ("swing", "🪢 Качели"),
+    ("tada", "🎉 Та-дам!"),
+    ("rubber", "🧶 Резинка"),
+    ("jello_h", "🌊 Волна по X"),
+    ("jello_v", "🌋 Волна по Y"),
+    ("flip_h", "🪞 Отражение X"),
+    ("flip_v", "🙃 Отражение Y"),
+    ("pop", "💥 Всплытие"),
+    ("drop", "⬇️ Падение"),
+    ("rise", "⬆️ Взлёт"),
+    ("slide_l", "⬅️ Выезд слева"),
+    ("slide_r", "➡️ Выезд справа"),
+    ("spin_pulse", "💫 Вихрь-пульс"),
+    ("twist", "🌪 Скручивание"),
+    ("dance", "💃 Танец"),
+    ("vibrate", "📳 Вибрация"),
+    ("glitch", "👾 Глитч"),
+    ("blink", "✨ Мерцание"),
+    ("fade_pulse", "👻 Призрак"),
+    ("breathe", "🧘 Дыхание"),
+    ("nod", "🙂 Кивок"),
+    ("headshake", "🙅 Нет-нет"),
+    ("hop", "🐇 Подскок"),
+    ("roll", "🛞 Перекат"),
+    ("orbit", "🪐 Орбита"),
+    ("figure8", "♾ Восьмёрка"),
+    ("zigzag", "⚡ Зигзаг"),
+    ("spiral", "🐚 Спираль"),
+    ("spring", "🌀 Пружина"),
+    ("squash", "🥞 Сплющивание"),
+    ("stretch", "🦒 Вытягивание"),
+    ("tilt_l", "↖️ Наклон влево"),
+    ("tilt_r", "↗️ Наклон вправо"),
+    ("drunk", "🍻 Шатание"),
+    ("alarm", "⏰ Будильник"),
+    ("rocket", "🚀 Ракета"),
+    ("ufo", "🛸 НЛО"),
+    ("phantom", "🌫 Растворение"),
+    ("party", "🥳 Вечеринка"),
 ]
 
-# Категория 2: Человеческие эмоции (розовая маркировка 🩷)
 EMOTION_EFFECTS = [
-    ("emo_anger", "🩷 Злость (тряска)"),
-    ("emo_excitement", "🩷 Волнение (дрожь)"),
-    ("emo_fear", "🩷 Страх (замирание)"),
-    ("emo_joy", "🩷 Радость (подпрыгивание)"),
-    ("emo_sadness", "🩷 Грусть (поникание)"),
-    ("emo_surprise", "🩷 Удивление (вздрагивание)"),
-    ("emo_fatigue", "🩷 Усталость (волочение)"),
-    ("emo_impatience", "🩷 Нетерпение (постукивание)"),
-    ("emo_shyness", "🩷 Смущение (сжатие)"),
-    ("emo_pride", "🩷 Гордость (выпрямление)"),
-    ("emo_disgust", "🩷 Отвращение (отшатывание)"),
-    ("emo_boredom", "🩷 Скука (раскачивание)"),
-    ("emo_panic", "🩷 Паника (метание)"),
-    ("emo_relief", "🩷 Облегчение (опадание)"),
-    ("emo_curiosity", "🩷 Любопытство (наклон)"),
-    ("emo_suspicion", "🩷 Подозрительность (прищур)"),
-    ("emo_resolve", "🩷 Решимость (рывок)"),
-    ("emo_offense", "🩷 Обида (отворачивание)"),
-    ("emo_confusion", "🩷 Растерянность (озирание)"),
-    ("emo_delight", "🩷 Восторг (всплеск)"),
+    ("emo_anger", "💢 Злость (тряска)"),
+    ("emo_excitement", "😰 Волнение (дрожь)"),
+    ("emo_fear", "😱 Страх (замирание)"),
+    ("emo_joy", "😄 Радость (подпрыгивание)"),
+    ("emo_sadness", "😢 Грусть (поникание)"),
+    ("emo_surprise", "😲 Удивление (вздрагивание)"),
+    ("emo_fatigue", "😩 Усталость (волочение)"),
+    ("emo_impatience", "😤 Нетерпение (постукивание)"),
+    ("emo_shyness", "😳 Смущение (сжатие)"),
+    ("emo_pride", "🦚 Гордость (выпрямление)"),
+    ("emo_disgust", "🤢 Отвращение (отшатывание)"),
+    ("emo_boredom", "🥱 Скука (раскачивание)"),
+    ("emo_panic", "🤯 Паника (метание)"),
+    ("emo_relief", "😮‍💨 Облегчение (опадание)"),
+    ("emo_curiosity", "🧐 Любопытство (наклон)"),
+    ("emo_suspicion", "🤨 Подозрительность (прищур)"),
+    ("emo_resolve", "😠 Решимость (рывок)"),
+    ("emo_offense", "😒 Обида (отворачивание)"),
+    ("emo_confusion", "😕 Растерянность (озирание)"),
+    ("emo_delight", "🤩 Восторг (всплеск)"),
 ]
 
-ALL_EFFECTS_MAP = dict(STANDARD_EFFECTS + EMOTION_EFFECTS)
+ALL_EFFECTS_MAP = {}
+for eid, lbl in STANDARD_EFFECTS:
+    ALL_EFFECTS_MAP[eid] = ("std", lbl)
+for eid, lbl in EMOTION_EFFECTS:
+    ALL_EFFECTS_MAP[eid] = ("emo", lbl)
 
 # ==========================================
 # 3. ВЕКТОРИЗАТОР С ГЛАДКИМИ КОНТУРАМИ (MARCHING SQUARES + RDP + CHAIKIN)
@@ -403,7 +405,7 @@ def vectorize_image_smooth(img_bytes, grid_size=180, max_colors=8, epsilon=0.65,
 # 4. ГЕНЕРАТОР АНИМАЦИИ LOTTIE (.TGS, 60 FPS)
 # ==========================================
 def build_keyframes(effect_id, total_frames=120):
-    steps = 48
+    steps = 48 if effect_id.startswith("emo_") else 24
     pos_kf = []
     scale_kf = []
     rot_kf = []
@@ -575,265 +577,253 @@ def build_keyframes(effect_id, total_frames=120):
             rot = 15.0 * math.sin(ang * 2)
             py = 256.0 - 20.0 * abs(math.sin(ang * 2))
 
-        # --- 20 ЧЕЛОВЕЧЕСКИХ ЭМОЦИЙ (2D-АНИМАЦИЯ ПРЕДМЕТА БЕЗ ЛИЦА) ---
+        # --- 20 ЭМОЦИОНАЛЬНЫХ АНИМАЦИЙ ПРЕДМЕТА ---
         elif effect_id == "emo_anger":
-            # Злость: быстрая мелкая вибрация + раздувание ("вскипание")
-            boil = math.sin(ang) ** 2
-            px = 256.0 + 14.0 * math.sin(ang * 16) * (0.4 + 0.6 * boil)
-            py = 256.0 - 6.0 * boil + 4.0 * math.cos(ang * 16)
-            sx = 100.0 + 16.0 * boil
-            sy = 100.0 + 12.0 * boil
-            rot = 5.0 * math.sin(ang * 16)
+            boil = 0.5 - 0.5 * math.cos(ang)
+            px = 256.0 + (7.0 + 6.0 * boil) * math.sin(ang * 24)
+            py = 256.0 - 4.0 * boil + 3.0 * math.cos(ang * 24)
+            sx = 100.0 + 14.0 * boil
+            sy = 100.0 + 10.0 * boil
+            rot = 4.0 * math.sin(ang * 24)
 
         elif effect_id == "emo_excitement":
-            # Волнение: неровное подрагивание с периодическими паузами
             burst = max(0.0, math.sin(ang * 2)) ** 2
-            px = 256.0 + 9.0 * math.sin(ang * 18) * burst
-            py = 256.0 - 4.0 * burst
-            sx = 100.0 - 5.0 * burst
-            sy = 100.0 + 6.0 * burst
-            rot = 3.5 * math.cos(ang * 18) * burst
+            px = 256.0 + 5.0 * burst * math.sin(ang * 28)
+            py = 256.0 + 2.5 * burst * math.cos(ang * 28)
+            sx = 100.0 - 4.0 * burst
+            sy = 100.0 + 4.0 * burst
+            rot = 3.0 * burst * math.sin(ang * 28)
 
         elif effect_id == "emo_fear":
-            # Страх: резкое сжатие к земле и замирание в уменьшенном силуэте
-            if p < 0.15:
-                k = p / 0.15
-                py = 256.0 + 28.0 * k
-                sx = 100.0 + 18.0 * k
-                sy = 100.0 - 24.0 * k
-            elif p < 0.80:
-                shiver = math.sin(ang * 20) * 1.5
-                px = 256.0 + shiver
-                py = 284.0
-                sx, sy = 118.0, 76.0
+            if p < 0.14:
+                k = p / 0.14
+                py = 256.0 - 18.0 * math.sin(k * math.pi)
+                sx = 100.0 - 8.0 * math.sin(k * math.pi)
+                sy = 100.0 + 10.0 * math.sin(k * math.pi)
+            elif p < 0.85:
+                k = min(1.0, (p - 0.14) / 0.12)
+                sx = 100.0 - 18.0 * k
+                sy = 100.0 - 22.0 * k
+                py = 256.0 + 34.0 * k
+                px = 256.0 + 1.8 * math.sin(ang * 36)
             else:
-                k = (1.0 - p) / 0.20
-                py = 256.0 + 28.0 * k
-                sx = 100.0 + 18.0 * k
-                sy = 100.0 - 24.0 * k
+                k = 1.0 - (p - 0.85) / 0.15
+                sx = 100.0 - 18.0 * k
+                sy = 100.0 - 22.0 * k
+                py = 256.0 + 34.0 * k
 
         elif effect_id == "emo_joy":
-            # Радость: легкие, ритмичные пружинистые подскоки с покачиванием
             hop = abs(math.sin(ang * 3))
+            py = 256.0 - 38.0 * hop
             squash = math.cos(ang * 6)
-            py = 256.0 - 36.0 * hop
-            px = 256.0 + 12.0 * math.sin(ang * 3)
-            sx = 100.0 - 10.0 * hop + 6.0 * squash
-            sy = 100.0 + 12.0 * hop - 6.0 * squash
+            sx = 100.0 + 9.0 * squash
+            sy = 100.0 - 9.0 * squash
             rot = 9.0 * math.sin(ang * 3)
 
         elif effect_id == "emo_sadness":
-            # Грусть: медленное "стекание" вниз, расплющивание основания и наклон
             droop = 0.5 - 0.5 * math.cos(ang)
-            py = 256.0 + 26.0 * droop
-            px = 256.0 - 8.0 * droop
-            sx = 100.0 + 18.0 * droop
-            sy = 100.0 - 22.0 * droop
-            rot = -9.0 * droop
+            sx = 100.0 + 16.0 * droop
+            sy = 100.0 - 20.0 * droop
+            py = 256.0 + 30.0 * droop
+            rot = -8.0 * droop
 
         elif effect_id == "emo_surprise":
-            # Удивление: резкий подскок вверх с вытягиванием, зависание в воздухе и падение
-            if p < 0.14:
-                k = p / 0.14
-                py = 256.0 - 58.0 * math.sin(k * math.pi / 2)
-                sx = 100.0 - 18.0 * k
-                sy = 100.0 + 26.0 * k
-            elif p < 0.45:
-                py = 198.0
-                sx, sy = 82.0, 126.0
-            elif p < 0.62:
-                k = (p - 0.45) / 0.17
-                py = 198.0 + 68.0 * (k ** 2)
-                sx = 82.0 + 34.0 * k
-                sy = 126.0 - 42.0 * k
+            if p < 0.10:
+                k = p / 0.10
+                py = 256.0 + 14.0 * k
+                sx = 100.0 + 14.0 * k
+                sy = 100.0 - 14.0 * k
+            elif p < 0.28:
+                k = (p - 0.10) / 0.18
+                py = 256.0 + 14.0 - 74.0 * math.sin(k * math.pi * 0.5)
+                sx = 100.0 - 16.0 * math.sin(k * math.pi * 0.5)
+                sy = 100.0 + 24.0 * math.sin(k * math.pi * 0.5)
+            elif p < 0.55:
+                py = 256.0 - 60.0
+                sx = 88.0
+                sy = 118.0
+            elif p < 0.72:
+                k = (p - 0.55) / 0.17
+                py = 256.0 - 60.0 * (1.0 - k) + 12.0 * math.sin(k * math.pi)
+                sx = 100.0 + 16.0 * math.sin(k * math.pi)
+                sy = 100.0 - 14.0 * math.sin(k * math.pi)
             else:
-                k = (p - 0.62) / 0.38
-                damp = math.exp(-k * 5.0) * math.cos(k * math.pi * 3)
-                py = 256.0 + 10.0 * damp
-                sx = 100.0 + 16.0 * damp
-                sy = 100.0 - 16.0 * damp
+                k = (p - 0.72) / 0.28
+                py = 256.0 - 6.0 * math.sin(k * math.pi) * (1.0 - k)
 
         elif effect_id == "emo_fatigue":
-            # Усталость: тяжелое волочение рывками с отставанием верхней части
-            drag = math.sin(ang)
-            step_wave = math.sin(ang * 2)
-            px = 256.0 + 24.0 * drag
-            py = 256.0 + 14.0 + 6.0 * abs(step_wave)
-            sx = 100.0 + 10.0
-            sy = 100.0 - 12.0 - 4.0 * abs(step_wave)
+            cycle = (p * 2.0) % 1.0
+            drag = 0.5 - 0.5 * math.cos(cycle * 2.0 * math.pi)
+            px = 256.0 + 22.0 * math.sin(ang)
+            py = 256.0 + 24.0 + 8.0 * drag
+            sx = 100.0 + 15.0 + 6.0 * drag
+            sy = 100.0 - 16.0 - 6.0 * drag
             rot = -14.0 * math.cos(ang)
 
         elif effect_id == "emo_impatience":
-            # Нетерпение: ритмичное ускоряющееся постукивание без отрыва от земли
-            freq = 6.0 + 6.0 * (0.5 - 0.5 * math.cos(ang))
-            tap = abs(math.sin(p * math.pi * freq))
-            py = 256.0 - 10.0 * tap
-            sx = 100.0 + 8.0 * (1.0 - tap)
-            sy = 100.0 - 8.0 * (1.0 - tap)
-            rot = 6.0 * math.sin(p * math.pi * freq)
+            tap = abs(math.sin(ang * 6)) ** 3
+            py = 256.0 - 14.0 * tap
+            rot = 7.0 * tap * (1 if math.sin(ang * 6) >= 0 else -1)
+            sx = 100.0 + 6.0 * (1.0 - tap)
+            sy = 100.0 - 6.0 * (1.0 - tap)
 
         elif effect_id == "emo_shyness":
-            # Смущение: плавное уменьшение в объеме, наклон вниз и в сторону
             shy = 0.5 - 0.5 * math.cos(ang)
-            px = 256.0 - 18.0 * shy
-            py = 256.0 + 22.0 * shy
             sx = 100.0 - 20.0 * shy
-            sy = 100.0 - 22.0 * shy
-            rot = -16.0 * shy
+            sy = 100.0 - 18.0 * shy
+            px = 256.0 - 16.0 * shy + 2.0 * math.sin(ang * 16) * shy
+            py = 256.0 + 26.0 * shy
+            rot = -12.0 * shy
 
         elif effect_id == "emo_pride":
-            # Гордость: максимальное вытягивание вверх и величественное откидывание назад
-            proud = 0.5 - 0.5 * math.cos(ang)
-            py = 256.0 - 24.0 * proud
-            px = 256.0 - 10.0 * proud
-            sx = 100.0 - 10.0 * proud
-            sy = 100.0 + 24.0 * proud
-            rot = -12.0 * proud
+            tall = 0.5 - 0.5 * math.cos(ang)
+            sx = 100.0 - 10.0 * tall
+            sy = 100.0 + 20.0 * tall
+            py = 256.0 - 24.0 * tall
+            rot = -10.0 * tall
 
         elif effect_id == "emo_disgust":
-            # Отвращение: резкий отклоняющий рывок назад с фиксацией
             if p < 0.20:
-                k = math.sin((p / 0.20) * math.pi / 2)
+                k = p / 0.20
+                px = 256.0 - 38.0 * k
+                rot = -22.0 * k
+                sx = 100.0 - 10.0 * k
+                sy = 100.0 + 8.0 * k
             elif p < 0.75:
-                k = 1.0
+                shudder = 2.5 * math.sin(ang * 24) * max(0.0, 1.0 - (p - 0.20) / 0.55)
+                px = 256.0 - 38.0 + shudder
+                rot = -22.0 + shudder
+                sx = 90.0
+                sy = 108.0
             else:
                 k = 1.0 - (p - 0.75) / 0.25
-            px = 256.0 - 30.0 * k
-            py = 256.0 - 10.0 * k
-            sx = 100.0 - 12.0 * k
-            sy = 100.0 + 10.0 * k
-            rot = -22.0 * k
+                px = 256.0 - 38.0 * k
+                rot = -22.0 * k
+                sx = 100.0 - 10.0 * k
+                sy = 100.0 + 8.0 * k
 
         elif effect_id == "emo_boredom":
-            # Скука: монотонные маятникообразные покачивания без смены формы
-            sway = math.sin(ang * 2)
-            px = 256.0 + 16.0 * sway
+            sway = math.sin(ang)
+            px = 256.0 + 18.0 * sway
             rot = 14.0 * sway
+            py = 256.0 + 12.0
+            sx = 105.0
+            sy = 94.0
 
         elif effect_id == "emo_panic":
-            # Паника: хаотичные резкие смены направления с сильным наклоном вперед
-            px = 256.0 + 44.0 * math.sin(ang * 3)
-            py = 256.0 - 16.0 * abs(math.sin(ang * 6))
-            vel_dir = math.cos(ang * 3)
-            rot = 22.0 * vel_dir
-            sx = 100.0 + 10.0 * abs(vel_dir)
-            sy = 100.0 - 8.0 * abs(vel_dir)
+            dart = math.sin(ang * 4)
+            px = 256.0 + 44.0 * dart + 4.0 * math.sin(ang * 20)
+            py = 256.0 - 16.0 * abs(math.cos(ang * 4))
+            rot = 22.0 * math.cos(ang * 4)
+            sx = 100.0 + 10.0 * abs(math.cos(ang * 4))
+            sy = 100.0 - 8.0 * abs(math.cos(ang * 4))
 
         elif effect_id == "emo_relief":
-            # Облегчение: напряженный вдох вверх, затем мягкое оседание на выдохе
             if p < 0.30:
-                k = math.sin((p / 0.30) * math.pi / 2)
-                py = 256.0 - 20.0 * k
+                k = p / 0.30
+                py = 256.0 - 18.0 * k
                 sx = 100.0 - 8.0 * k
-                sy = 100.0 + 16.0 * k
+                sy = 100.0 + 12.0 * k
+            elif p < 0.65:
+                k = (p - 0.30) / 0.35
+                ease = 1.0 - (1.0 - k) ** 2
+                py = 256.0 - 18.0 + 48.0 * ease
+                sx = 100.0 - 8.0 + 28.0 * ease
+                sy = 100.0 + 12.0 - 32.0 * ease
             else:
-                k = math.sin(((p - 0.30) / 0.70) * math.pi)
-                py = 256.0 + 24.0 * k
+                k = 1.0 - (p - 0.65) / 0.35
+                py = 256.0 + 30.0 * k
                 sx = 100.0 + 20.0 * k
                 sy = 100.0 - 20.0 * k
 
         elif effect_id == "emo_curiosity":
-            # Любопытство: плавное вытягивание в сторону интереса с наклоном набок
-            peek = 0.5 - 0.5 * math.cos(ang)
-            px = 256.0 + 24.0 * peek
-            py = 256.0 - 12.0 * peek
-            sx = 100.0 - 8.0 * peek
-            sy = 100.0 + 16.0 * peek
-            rot = 18.0 * peek
+            lean = 0.5 - 0.5 * math.cos(ang)
+            px = 256.0 + 22.0 * lean
+            py = 256.0 - 10.0 * lean
+            rot = 18.0 * lean
+            sx = 100.0 - 6.0 * lean
+            sy = 100.0 + 12.0 * lean
 
         elif effect_id == "emo_suspicion":
-            # Подозрительность: медленное вытягивание вверх, наклон вперед и жесткая фиксация
-            if p < 0.35:
-                k = p / 0.35
-            elif p < 0.80:
-                k = 1.0
-            else:
-                k = 1.0 - (p - 0.80) / 0.20
-            py = 256.0 - 22.0 * k
-            px = 256.0 + 16.0 * k
-            sx = 100.0 - 14.0 * k
-            sy = 100.0 + 20.0 * k
-            rot = 11.0 * k
+            squint = 0.5 - 0.5 * math.cos(ang)
+            px = 256.0 + 16.0 * squint
+            py = 256.0 - 16.0 * squint
+            rot = 11.0 * squint
+            sx = 100.0 - 14.0 * squint
+            sy = 100.0 + 18.0 * squint
 
         elif effect_id == "emo_resolve":
-            # Решимость: медленный замах назад (anticipation), резкий выпад вперед и отдача
-            if p < 0.35:
-                k = p / 0.35
-                px = 256.0 - 28.0 * k
-                sx = 100.0 + 14.0 * k
-                sy = 100.0 - 12.0 * k
+            if p < 0.30:
+                k = p / 0.30
+                px = 256.0 - 26.0 * k
                 rot = -14.0 * k
-            elif p < 0.50:
-                k = (p - 0.35) / 0.15
-                px = 228.0 + 72.0 * (k ** 2)
-                sx = 114.0 - 24.0 * k
-                sy = 88.0 + 24.0 * k
+                sx = 100.0 + 10.0 * k
+                sy = 100.0 - 8.0 * k
+            elif p < 0.45:
+                k = (p - 0.30) / 0.15
+                px = 256.0 - 26.0 + 68.0 * k
                 rot = -14.0 + 32.0 * k
+                sx = 100.0 + 12.0 * math.sin(k * math.pi)
+                sy = 100.0 - 10.0 * math.sin(k * math.pi)
             elif p < 0.80:
-                k = (p - 0.50) / 0.30
-                recoil = math.exp(-k * 6.0) * math.cos(k * math.pi * 2)
-                px = 300.0 - 8.0 * (1.0 - recoil)
-                rot = 18.0 * recoil
+                recoil = math.sin((p - 0.45) / 0.35 * math.pi * 2) * math.exp(-(p - 0.45) * 6)
+                px = 256.0 + 42.0 + 6.0 * recoil
+                rot = 18.0 + 4.0 * recoil
             else:
                 k = 1.0 - (p - 0.80) / 0.20
-                px = 256.0 + 36.0 * k
+                px = 256.0 + 42.0 * k
+                rot = 18.0 * k
 
         elif effect_id == "emo_offense":
-            # Обида: резкий поворот "спиной" (отзеркаливание X), замирание и надувание
-            if p < 0.18:
-                k = p / 0.18
-                sx = 100.0 * math.cos(k * math.pi)
-                if abs(sx) < 8.0:
-                    sx = 8.0 if sx >= 0 else -8.0
-                py = 256.0 - 16.0 * math.sin(k * math.pi)
-            elif p < 0.82:
-                puff = math.sin(((p - 0.18) / 0.64) * math.pi)
-                sx = -100.0 - 16.0 * puff
-                sy = 100.0 + 12.0 * puff
-                px = 256.0 - 14.0
-                rot = -8.0 * puff
+            if p < 0.20:
+                k = p / 0.20
+                px = 256.0 - 24.0 * k
+                py = 256.0 - 12.0 * math.sin(k * math.pi)
+                rot = -16.0 * k
+                sx = 100.0 * (1.0 - 2.0 * k)
+                if abs(sx) < 12.0:
+                    sx = 12.0 if sx >= 0 else -12.0
+            elif p < 0.80:
+                puff = 0.5 - 0.5 * math.cos((p - 0.20) / 0.60 * 2.0 * math.pi)
+                px = 256.0 - 24.0
+                rot = -16.0
+                sx = -100.0 - 10.0 * puff
+                sy = 100.0 + 8.0 * puff
             else:
-                k = (p - 0.82) / 0.18
-                sx = -100.0 * math.cos(k * math.pi)
-                if abs(sx) < 8.0:
-                    sx = -8.0 if sx <= 0 else 8.0
+                k = 1.0 - (p - 0.80) / 0.20
+                px = 256.0 - 24.0 * k
+                rot = -16.0 * k
+                sx = 100.0 * (1.0 - 2.0 * k)
+                if abs(sx) < 12.0:
+                    sx = 12.0 if sx >= 0 else -12.0
 
         elif effect_id == "emo_confusion":
-            # Растерянность: отрывистые повороты влево-вправо с паузами и легким подскоком
-            if p < 0.20:
-                rot = -16.0 * math.sin((p / 0.20) * math.pi / 2)
-                px = 256.0 - 12.0 * math.sin((p / 0.20) * math.pi / 2)
-            elif p < 0.42:
-                rot = -16.0
-                px = 244.0
-            elif p < 0.60:
-                k = (p - 0.42) / 0.18
-                rot = -16.0 + 32.0 * k
-                px = 244.0 + 24.0 * k
-                py = 256.0 - 14.0 * math.sin(k * math.pi)
-            elif p < 0.82:
-                rot = 16.0
-                px = 268.0
+            if p < 0.25:
+                k = min(1.0, p / 0.12)
+                px = 256.0 - 18.0 * k
+                rot = -14.0 * k
+                py = 256.0 - 10.0 * math.sin(k * math.pi)
+            elif p < 0.55:
+                k = min(1.0, (p - 0.25) / 0.12)
+                px = 256.0 - 18.0 + 38.0 * k
+                rot = -14.0 + 28.0 * k
+                py = 256.0 - 10.0 * math.sin(k * math.pi)
+            elif p < 0.80:
+                k = min(1.0, (p - 0.55) / 0.12)
+                px = 256.0 + 20.0 - 28.0 * k
+                rot = 14.0 - 22.0 * k
             else:
-                k = 1.0 - (p - 0.82) / 0.18
-                rot = 16.0 * k
-                px = 256.0 + 12.0 * k
+                k = 1.0 - (p - 0.80) / 0.20
+                px = 256.0 - 8.0 * k
+                rot = -8.0 * k
 
         elif effect_id == "emo_delight":
-            # Восторг: серия быстрых высоких прыжков с сильным растяжением и плюханьем
-            jump_phase = (p * 3.0) % 1.0
-            if jump_phase < 0.22:
-                k = jump_phase / 0.22
-                py = 256.0 + 14.0 * math.sin(k * math.pi)
-                sx = 100.0 + 22.0 * math.sin(k * math.pi)
-                sy = 100.0 - 20.0 * math.sin(k * math.pi)
-            else:
-                k = (jump_phase - 0.22) / 0.78
-                arc = math.sin(k * math.pi)
-                py = 256.0 - 56.0 * arc
-                sx = 100.0 - 18.0 * arc
-                sy = 100.0 + 26.0 * arc
-            rot = 10.0 * math.sin(ang * 3)
+            jump = abs(math.sin(ang * 4))
+            py = 256.0 - 52.0 * jump
+            stretch = math.sin(ang * 4) ** 2
+            sx = 100.0 - 14.0 * stretch + 12.0 * (1.0 - stretch)
+            sy = 100.0 + 20.0 * stretch - 12.0 * (1.0 - stretch)
+            rot = 12.0 * math.sin(ang * 4)
 
         pos_kf.append({"t": t, "s": [round(px, 1), round(py, 1)], "i": {"x": [0.5], "y": [1]}, "o": {"x": [0.5], "y": [0]}})
         scale_kf.append({"t": t, "s": [round(sx, 1), round(sy, 1)], "i": {"x": [0.5], "y": [1]}, "o": {"x": [0.5], "y": [0]}})
@@ -949,55 +939,52 @@ def download_tg_file(file_id):
     with urllib.request.urlopen(dl_url, timeout=30) as resp:
         return resp.read(), file_path
 
+def build_menu_text(cat="std"):
+    if cat == "emo":
+        return (
+            "✅ Картинка готова! Выберите анимацию:\n\n"
+            "🩷 <b>Категория: ЭМОЦИИ (20 шт.)</b>\n"
+            "<i>Живые реакции предмета: злость, страх, радость, смущение, восторг и др.</i>"
+        )
+    return (
+        "✅ Картинка готова! Выберите анимацию:\n\n"
+        "🔵 <b>Категория: ОБЫЧНЫЕ (50 шт.)</b>\n"
+        "<i>Базовые движения: пульс, прыжок, вращение, желе, маятник и др.</i>"
+    )
+
 def build_keyboard(cat="std", page=0):
-    items = STANDARD_EFFECTS if cat == "std" else EMOTION_EFFECTS
+    items = EMOTION_EFFECTS if cat == "emo" else STANDARD_EFFECTS
+    badge = "🩷" if cat == "emo" else "🔵"
+
     per_page = 10
     total_pages = (len(items) + per_page - 1) // per_page
     page = max(0, min(page, total_pages - 1))
     start = page * per_page
     chunk = items[start:start + per_page]
 
-    # Верхняя панель переключения категорий с цветовой маркировкой
-    std_title = "🔵 Обычные (50) ✓" if cat == "std" else "🔵 Обычные (50)"
-    emo_title = "🩷 Эмоции (20) ✓" if cat == "emo" else "🩷 Эмоции (20)"
-    rows = [[
-        {"text": std_title, "callback_data": "cat:std:0"},
-        {"text": emo_title, "callback_data": "cat:emo:0"},
-    ]]
+    rows = []
+    # Верхняя панель переключения категорий с цветовой индикацией
+    tab_std = "🔵 [ Обычные · 50 ]" if cat == "std" else "🔵 Обычные (50)"
+    tab_emo = "🩷 [ Эмоции · 20 ]" if cat == "emo" else "🩷 Эмоции (20)"
+    rows.append([
+        {"text": tab_std, "callback_data": "cat:std"},
+        {"text": tab_emo, "callback_data": "cat:emo"},
+    ])
 
     for i in range(0, len(chunk), 2):
         row = []
         for eff_id, label in chunk[i:i + 2]:
-            row.append({"text": label, "callback_data": f"eff:{eff_id}"})
+            row.append({"text": f"{badge} {label}", "callback_data": f"eff:{eff_id}"})
         rows.append(row)
 
     nav = []
     if page > 0:
-        nav.append({"text": "◀️ Назад", "callback_data": f"cat:{cat}:{page - 1}"})
-    nav.append({"text": f"📄 {page + 1}/{total_pages}", "callback_data": "noop"})
+        nav.append({"text": "◀️ Назад", "callback_data": f"page:{cat}:{page - 1}"})
+    nav.append({"text": f"{badge} {page + 1}/{total_pages}", "callback_data": "noop"})
     if page < total_pages - 1:
-        nav.append({"text": "Вперёд ▶️", "callback_data": f"cat:{cat}:{page + 1}"})
+        nav.append({"text": "Вперёд ▶️", "callback_data": f"page:{cat}:{page + 1}"})
     rows.append(nav)
     return {"inline_keyboard": rows}
-
-def get_category_caption(cat="std"):
-    if cat == "std":
-        return (
-            "✅ Картинка готова! Выберите анимацию:
-
-"
-            "🔵 <b>Обычные эффекты</b> — базовые движения и физика (50 шт.)
-"
-            "🩷 <b>Человеческие эмоции</b> — 2D-анимация характера (20 шт.)"
-        )
-    return (
-        "✅ Картинка готова! Выберите эмоцию:
-
-"
-        "🩷 <b>Человеческие эмоции</b> — передача чувств через движение (20 шт.)
-"
-        "🔵 <b>Обычные эффекты</b> — базовые анимации (50 шт.)"
-    )
 
 # ==========================================
 # 6. ОСНОВНОЙ ЦИКЛ ПОЛЛИНГА
@@ -1033,17 +1020,7 @@ def run_bot():
                     if text.startswith("/start"):
                         tg_request("sendMessage", {
                             "chat_id": chat_id,
-                            "text": (
-                                "👋 Отправьте мне картинку (PNG, WEBP, JPG или SVG), и я превращу её в плавный "
-                                "анимированный .TGS стикер (60 FPS)!
-
-"
-                                "В меню доступны 2 категории:
-"
-                                "🔵 Обычные эффекты (50)
-"
-                                "🩷 Человеческие эмоции (20)"
-                            )
+                            "text": "👋 Отправьте мне картинку (PNG, WEBP, JPG или SVG), и я превращу её в плавный анимированный .TGS стикер (60 FPS) с выбором из 70 эффектов (50 обычных и 20 эмоций)!"
                         })
                         continue
 
@@ -1084,7 +1061,7 @@ def run_bot():
                         tg_request("editMessageText", {
                             "chat_id": chat_id,
                             "message_id": wait_msg["result"]["message_id"],
-                            "text": get_category_caption("std"),
+                            "text": build_menu_text("std"),
                             "parse_mode": "HTML",
                             "reply_markup": build_keyboard("std", 0)
                         })
@@ -1107,13 +1084,26 @@ def run_bot():
                         continue
 
                     if data.startswith("cat:"):
-                        _, cat, page_str = data.split(":", 2)
-                        page = int(page_str)
+                        cat = data.split(":", 1)[1]
                         tg_request("editMessageText", {
                             "chat_id": chat_id,
                             "message_id": msg_id,
-                            "text": get_category_caption(cat),
+                            "text": build_menu_text(cat),
                             "parse_mode": "HTML",
+                            "reply_markup": build_keyboard(cat, 0)
+                        })
+                        tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
+                        continue
+
+                    if data.startswith("page:"):
+                        parts = data.split(":")
+                        if len(parts) == 3:
+                            cat, page = parts[1], int(parts[2])
+                        else:
+                            cat, page = "std", int(parts[1])
+                        tg_request("editMessageReplyMarkup", {
+                            "chat_id": chat_id,
+                            "message_id": msg_id,
                             "reply_markup": build_keyboard(cat, page)
                         })
                         tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
@@ -1132,8 +1122,8 @@ def run_bot():
                         tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🎬 Создаю гладкий .TGS стикер..."})
                         tgs_bytes = generate_tgs(USER_IMAGES[uid], eff_id)
                         kb_size = len(tgs_bytes) / 1024.0
-                        eff_label = ALL_EFFECTS_MAP.get(eff_id, eff_id)
-                        cat_tag = "🩷 Человеческие эмоции" if eff_id.startswith("emo_") else "🔵 Обычные эффекты"
+                        cat_code, eff_label = ALL_EFFECTS_MAP.get(eff_id, ("std", eff_id))
+                        cat_badge = "🩷 Эмоция" if cat_code == "emo" else "🔵 Обычный"
 
                         tg_request(
                             "sendSticker",
@@ -1142,8 +1132,7 @@ def run_bot():
                         )
                         tg_request("sendMessage", {
                             "chat_id": chat_id,
-                            "text": f"✨ {eff_label}
-📂 Категория: {cat_tag} ({kb_size:.1f} КБ, 60 FPS)"
+                            "text": f"✨ {cat_badge}: {eff_label} ({kb_size:.1f} КБ, 60 FPS)"
                         })
 
         except Exception as e:
