@@ -3,3 +3,4 @@ opencv-python-headless
 Pillow
 python-telegram-bot
 svgpathtools
+cairosvg
