@@ -7,26 +7,50 @@ import time
 import math
 import uuid
 import hashlib
-import subprocess
 import threading
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-# ---------------------------------------------------------
-# 0. INSTANT HEALTH SERVER BEFORE ANY HEAVY IMPORTS
-# ---------------------------------------------------------
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "10000"))
-SVG_ENABLED = False
+MAX_TGS_BYTES = 60 * 1024  # 60 KB strict Telegram limit
+
+DEFAULT_ALLOWED_IDS = {473133388, 6829293240}
+_env_allowed = os.environ.get("ALLOWED_USERS", "").strip()
+if _env_allowed:
+    ALLOWED_USERS = {
+        int(x.strip()) for x in _env_allowed.split(",") if x.strip().isdigit()
+    } | DEFAULT_ALLOWED_IDS
+else:
+    ALLOWED_USERS = set(DEFAULT_ALLOWED_IDS)
+
+USER_IMAGES = {}
+USER_MODES = {}
+USER_PAGE = {}
+VECTOR_CACHE = {}
+
+SVG_SUPPORTED = False
+try:
+    import cairosvg  # type: ignore
+    SVG_SUPPORTED = True
+except Exception:
+    SVG_SUPPORTED = False
+
+from PIL import Image
 
 
+# ---------------------------------------------------------
+# 1. RENDER HEALTHCHECK SERVER (INSTANT STARTUP)
+# ---------------------------------------------------------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        status = f"OK - Private TGS Bot (50 Effects | SVG:{'ON' if SVG_ENABLED else 'OFF'})"
-        self.wfile.write(status.encode("utf-8"))
+        svg_flag = "ON" if SVG_SUPPORTED else "OFF"
+        msg = f"OK - Private Vector Lottie TGS Bot (50 Effects | SVG:{svg_flag})"
+        self.wfile.write(msg.encode("utf-8"))
 
     def do_HEAD(self):
         self.send_response(200)
@@ -40,54 +64,15 @@ def start_health_server():
     server = HTTPServer(("0.0.0.0", PORT), HealthHandler)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
-    print(f"Health server bound to 0.0.0.0:{PORT}", flush=True)
-
-
-start_health_server()
-
-# ---------------------------------------------------------
-# 1. SAFE DEPENDENCY LOADING (NO CRASH IF CAIRO MISSING)
-# ---------------------------------------------------------
-try:
-    from PIL import Image
-except ImportError:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "Pillow"])
-    from PIL import Image
-
-cairosvg = None
-try:
-    import cairosvg as _cairosvg
-    cairosvg = _cairosvg
-    SVG_ENABLED = True
-except Exception as svg_err:
-    print(f"SVG support disabled (cairosvg unavailable): {svg_err}", flush=True)
-    SVG_ENABLED = False
-
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-MAX_TGS_BYTES = 60 * 1024  # 60 KB strict Telegram limit
-
-DEFAULT_ALLOWED_IDS = {473133388, 6829293240}
-EXTRA_ALLOWED = os.environ.get("ALLOWED_USERS", "").strip()
-ALLOWED_USERS = set(DEFAULT_ALLOWED_IDS)
-if EXTRA_ALLOWED:
-    for part in EXTRA_ALLOWED.replace(";", ",").split(","):
-        part = part.strip()
-        if part.isdigit():
-            ALLOWED_USERS.add(int(part))
-
-USER_IMAGES = {}
-USER_MODES = {}
-USER_PAGE = {}
-VECTOR_CACHE = {}
-
-
-def is_authorized(user_id):
-    return user_id in ALLOWED_USERS
 
 
 # ---------------------------------------------------------
 # 2. TELEGRAM BOT API CLIENT
 # ---------------------------------------------------------
+def is_authorized(user_id):
+    return user_id in ALLOWED_USERS
+
+
 def tg_request(method, data=None, files=None, retries=2):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     last_err = None
@@ -170,30 +155,19 @@ def tg_download_file(file_id):
 def normalize_input_image(raw_bytes, filename="", mime_type=""):
     fname_low = (filename or "").lower()
     mime_low = (mime_type or "").lower()
-    head = raw_bytes[:512].lstrip()
-
+    head = raw_bytes[:300].lstrip()
     is_svg = (
         fname_low.endswith(".svg")
         or "svg" in mime_low
         or head.startswith(b"<svg")
         or (head.startswith(b"<?xml") and b"<svg" in raw_bytes[:1024].lower())
     )
-
     if is_svg:
-        if not SVG_ENABLED or cairosvg is None:
-            raise RuntimeError(
-                "На сервере Render отсутствует системная библиотека libcairo2 для SVG. "
-                "Отправьте PNG или WEBP, либо используйте Docker с libcairo2."
-            )
+        if not SVG_SUPPORTED:
+            raise RuntimeError("SVG недоступен на сервере (нет libcairo2). Отправьте PNG или WEBP.")
         png_bytes = cairosvg.svg2png(bytestring=raw_bytes, output_width=512, output_height=512)
-        test_im = Image.open(io.BytesIO(png_bytes))
-        test_im.verify()
-        return png_bytes, "SVG"
-
-    test_im = Image.open(io.BytesIO(raw_bytes))
-    fmt = test_im.format or "IMAGE"
-    test_im.verify()
-    return raw_bytes, fmt
+        return png_bytes
+    return raw_bytes
 
 
 # ---------------------------------------------------------
@@ -604,9 +578,15 @@ def get_transform_for_effect(eff_id):
     if eff_id == "pulse":
         s = make_kf([(0, [95, 95]), (90, [108, 108]), (180, [95, 95])])
     elif eff_id == "heartbeat":
-        s = make_kf([(0, [96, 96]), (22, [112, 112]), (45, [97, 97]), (68, [110, 110]), (100, [96, 96]), (180, [96, 96])])
+        s = make_kf([
+            (0, [96, 96]), (22, [112, 112]), (45, [97, 97]),
+            (68, [110, 110]), (100, [96, 96]), (180, [96, 96])
+        ])
     elif eff_id == "double_beat":
-        s = make_kf([(0, [95, 95]), (18, [114, 114]), (36, [95, 95]), (54, [108, 108]), (78, [95, 95]), (180, [95, 95])])
+        s = make_kf([
+            (0, [95, 95]), (18, [114, 114]), (36, [95, 95]),
+            (54, [108, 108]), (78, [95, 95]), (180, [95, 95])
+        ])
     elif eff_id == "breathe":
         s = make_kf([(0, [97, 97]), (90, [104, 104]), (180, [97, 97])])
         p = make_kf([(0, [256, 260]), (90, [256, 252]), (180, [256, 260])])
@@ -618,37 +598,77 @@ def get_transform_for_effect(eff_id):
     elif eff_id == "zoom_out":
         s = make_kf([(0, [110, 110]), (90, [82, 82]), (180, [110, 110])])
     elif eff_id == "pop_in":
-        s = make_kf([(0, [75, 75]), (35, [112, 112]), (60, [96, 96]), (85, [102, 102]), (145, [100, 100]), (180, [75, 75])])
+        s = make_kf([
+            (0, [75, 75]), (35, [112, 112]), (60, [96, 96]),
+            (85, [102, 102]), (145, [100, 100]), (180, [75, 75])
+        ])
     elif eff_id == "elastic_pop":
-        s = make_kf([(0, [85, 85]), (30, [116, 116]), (55, [92, 92]), (80, [106, 106]), (105, [98, 98]), (140, [100, 100]), (180, [85, 85])])
+        s = make_kf([
+            (0, [85, 85]), (30, [116, 116]), (55, [92, 92]),
+            (80, [106, 106]), (105, [98, 98]), (140, [100, 100]), (180, [85, 85])
+        ])
     elif eff_id == "throb":
-        s = make_kf([(0, [92, 92]), (45, [113, 113]), (90, [92, 92]), (135, [113, 113]), (180, [92, 92])])
-
+        s = make_kf([
+            (0, [92, 92]), (45, [113, 113]), (90, [92, 92]),
+            (135, [113, 113]), (180, [92, 92])
+        ])
     elif eff_id == "float":
         p = make_kf([(0, [256, 268]), (90, [256, 240]), (180, [256, 268])])
     elif eff_id == "hover_soft":
-        p = make_kf([(0, [252, 262]), (45, [256, 248]), (90, [260, 262]), (135, [256, 248]), (180, [252, 262])])
+        p = make_kf([
+            (0, [252, 262]), (45, [256, 248]), (90, [260, 262]),
+            (135, [256, 248]), (180, [252, 262])
+        ])
         r = make_kf([(0, -3), (90, 3), (180, -3)])
     elif eff_id == "bounce":
-        p = make_kf([(0, [256, 272]), (45, [256, 232]), (90, [256, 272]), (135, [256, 244]), (180, [256, 272])])
-        s = make_kf([(0, [106, 94]), (45, [96, 105]), (90, [106, 94]), (135, [98, 103]), (180, [106, 94])])
+        p = make_kf([
+            (0, [256, 272]), (45, [256, 232]), (90, [256, 272]),
+            (135, [256, 244]), (180, [256, 272])
+        ])
+        s = make_kf([
+            (0, [106, 94]), (45, [96, 105]), (90, [106, 94]),
+            (135, [98, 103]), (180, [106, 94])
+        ])
     elif eff_id == "high_jump":
-        p = make_kf([(0, [256, 278]), (25, [256, 282]), (70, [256, 218]), (115, [256, 278]), (180, [256, 278])])
-        s = make_kf([(0, [100, 100]), (25, [114, 86]), (70, [90, 112]), (115, [108, 92]), (145, [100, 100]), (180, [100, 100])])
+        p = make_kf([
+            (0, [256, 278]), (25, [256, 282]), (70, [256, 218]),
+            (115, [256, 278]), (180, [256, 278])
+        ])
+        s = make_kf([
+            (0, [100, 100]), (25, [114, 86]), (70, [90, 112]),
+            (115, [108, 92]), (145, [100, 100]), (180, [100, 100])
+        ])
     elif eff_id == "double_hop":
-        p = make_kf([(0, [256, 270]), (30, [256, 236]), (60, [256, 270]), (90, [256, 236]), (120, [256, 270]), (180, [256, 270])])
+        p = make_kf([
+            (0, [256, 270]), (30, [256, 236]), (60, [256, 270]),
+            (90, [256, 236]), (120, [256, 270]), (180, [256, 270])
+        ])
     elif eff_id == "drop_bounce":
-        p = make_kf([(0, [256, 224]), (45, [256, 276]), (70, [256, 248]), (95, [256, 276]), (115, [256, 262]), (135, [256, 276]), (180, [256, 224])])
+        p = make_kf([
+            (0, [256, 224]), (45, [256, 276]), (70, [256, 248]),
+            (95, [256, 276]), (115, [256, 262]), (135, [256, 276]), (180, [256, 224])
+        ])
     elif eff_id == "jelly":
-        s = make_kf([(0, [100, 100]), (36, [114, 86]), (72, [88, 112]), (108, [107, 93]), (144, [96, 104]), (180, [100, 100])])
+        s = make_kf([
+            (0, [100, 100]), (36, [114, 86]), (72, [88, 112]),
+            (108, [107, 93]), (144, [96, 104]), (180, [100, 100])
+        ])
     elif eff_id == "squish":
         s = make_kf([(0, [100, 100]), (45, [116, 82]), (90, [100, 100]), (135, [84, 114]), (180, [100, 100])])
     elif eff_id == "rubber":
-        s = make_kf([(0, [100, 100]), (30, [122, 78]), (55, [82, 118]), (80, [110, 90]), (105, [95, 105]), (135, [100, 100]), (180, [100, 100])])
+        s = make_kf([
+            (0, [100, 100]), (30, [122, 78]), (55, [82, 118]),
+            (80, [110, 90]), (105, [95, 105]), (135, [100, 100]), (180, [100, 100])
+        ])
     elif eff_id == "trampoline":
-        p = make_kf([(0, [256, 274]), (45, [256, 226]), (90, [256, 274]), (135, [256, 226]), (180, [256, 274])])
-        s = make_kf([(0, [112, 88]), (45, [92, 108]), (90, [112, 88]), (135, [92, 108]), (180, [112, 88])])
-
+        p = make_kf([
+            (0, [256, 274]), (45, [256, 226]), (90, [256, 274]),
+            (135, [256, 226]), (180, [256, 274])
+        ])
+        s = make_kf([
+            (0, [112, 88]), (45, [92, 108]), (90, [112, 88]),
+            (135, [92, 108]), (180, [112, 88])
+        ])
     elif eff_id == "wobble":
         r = make_kf([(0, 0), (45, -10), (90, 0), (135, 10), (180, 0)])
         p = make_kf([(0, [256, 256]), (45, [242, 256]), (90, [256, 256]), (135, [270, 256]), (180, [256, 256])])
@@ -665,10 +685,19 @@ def get_transform_for_effect(eff_id):
         p = {"a": 0, "k": [256, 440]}
         r = make_kf([(0, -14), (90, 14), (180, -14)])
     elif eff_id == "nod":
-        p = make_kf([(0, [256, 250]), (30, [256, 268]), (60, [256, 250]), (90, [256, 268]), (120, [256, 250]), (180, [256, 250])])
-        s = make_kf([(0, [100, 100]), (30, [103, 96]), (60, [100, 100]), (90, [103, 96]), (120, [100, 100]), (180, [100, 100])])
+        p = make_kf([
+            (0, [256, 250]), (30, [256, 268]), (60, [256, 250]),
+            (90, [256, 268]), (120, [256, 250]), (180, [256, 250])
+        ])
+        s = make_kf([
+            (0, [100, 100]), (30, [103, 96]), (60, [100, 100]),
+            (90, [103, 96]), (120, [100, 100]), (180, [100, 100])
+        ])
     elif eff_id == "shake":
-        p = make_kf([(0, [256, 256]), (18, [242, 256]), (36, [270, 256]), (54, [244, 256]), (72, [268, 256]), (90, [256, 256]), (180, [256, 256])])
+        p = make_kf([
+            (0, [256, 256]), (18, [242, 256]), (36, [270, 256]),
+            (54, [244, 256]), (72, [268, 256]), (90, [256, 256]), (180, [256, 256])
+        ])
     elif eff_id == "vibrate":
         pts = []
         for f in range(0, 180, 12):
@@ -686,12 +715,22 @@ def get_transform_for_effect(eff_id):
         pts.append((180, [256, 256]))
         p = make_kf(pts)
     elif eff_id == "alarm_ring":
-        r = make_kf([(0, 0), (15, -14), (30, 14), (45, -14), (60, 14), (75, -10), (90, 10), (105, 0), (180, 0)])
-        p = make_kf([(0, [256, 256]), (30, [256, 244]), (60, [256, 256]), (90, [256, 246]), (110, [256, 256]), (180, [256, 256])])
+        r = make_kf([
+            (0, 0), (15, -14), (30, 14), (45, -14), (60, 14),
+            (75, -10), (90, 10), (105, 0), (180, 0)
+        ])
+        p = make_kf([
+            (0, [256, 256]), (30, [256, 244]), (60, [256, 256]),
+            (90, [256, 246]), (110, [256, 256]), (180, [256, 256])
+        ])
     elif eff_id == "tada":
-        s = make_kf([(0, [100, 100]), (25, [88, 88]), (55, [112, 112]), (85, [112, 112]), (125, [100, 100]), (180, [100, 100])])
-        r = make_kf([(0, 0), (25, -6), (45, 6), (65, -6), (85, 6), (105, -3), (125, 0), (180, 0)])
-
+        s = make_kf([
+            (0, [100, 100]), (25, [88, 88]), (55, [112, 112]),
+            (85, [112, 112]), (125, [100, 100]), (180, [100, 100])
+        ])
+        r = make_kf([
+            (0, 0), (25, -6), (45, 6), (65, -6), (85, 6), (105, -3), (125, 0), (180, 0)
+        ])
     elif eff_id == "spin_cw":
         r = make_kf([(0, 0), (180, 360)], linear=True)
     elif eff_id == "spin_ccw":
@@ -725,7 +764,6 @@ def get_transform_for_effect(eff_id):
             ang = (i / 12.0) * 2.0 * math.pi
             pts.append((t, [round(256 + 24 * math.sin(ang), 1), round(256 + 12 * math.sin(2 * ang), 1)]))
         p = make_kf(pts)
-
     elif eff_id == "slide_lr":
         p = make_kf([(0, [232, 256]), (90, [280, 256]), (180, [232, 256])])
     elif eff_id == "slide_ud":
@@ -733,24 +771,43 @@ def get_transform_for_effect(eff_id):
     elif eff_id == "diag_sway":
         p = make_kf([(0, [236, 272]), (90, [276, 240]), (180, [236, 272])])
     elif eff_id == "square_walk":
-        p = make_kf([(0, [238, 238]), (45, [274, 238]), (90, [274, 274]), (135, [238, 274]), (180, [238, 238])])
+        p = make_kf([
+            (0, [238, 238]), (45, [274, 238]), (90, [274, 274]),
+            (135, [238, 274]), (180, [238, 238])
+        ])
     elif eff_id == "triangle_walk":
-        p = make_kf([(0, [256, 234]), (60, [278, 272]), (120, [234, 272]), (180, [256, 234])])
+        p = make_kf([
+            (0, [256, 234]), (60, [278, 272]), (120, [234, 272]), (180, [256, 234])
+        ])
     elif eff_id == "blink":
-        o = make_kf([(0, 100), (30, 35), (60, 100), (90, 35), (120, 100), (180, 100)])
+        o = make_kf([
+            (0, 100), (30, 35), (60, 100), (90, 35), (120, 100), (180, 100)
+        ])
     elif eff_id == "fade_pulse":
         o = make_kf([(0, 100), (90, 45), (180, 100)])
         s = make_kf([(0, [96, 96]), (90, [105, 105]), (180, [96, 96])])
     elif eff_id == "strobe_soft":
-        o = make_kf([(0, 100), (20, 40), (40, 100), (60, 40), (80, 100), (180, 100)])
-        s = make_kf([(0, [100, 100]), (40, [107, 107]), (80, [100, 100]), (180, [100, 100])])
+        o = make_kf([
+            (0, 100), (20, 40), (40, 100), (60, 40), (80, 100), (180, 100)
+        ])
+        s = make_kf([
+            (0, [100, 100]), (40, [107, 107]), (80, [100, 100]), (180, [100, 100])
+        ])
     elif eff_id == "spiral_zoom":
         s = make_kf([(0, [84, 84]), (90, [108, 108]), (180, [84, 84])])
         r = make_kf([(0, -15), (90, 15), (180, -15)])
     elif eff_id == "party":
-        p = make_kf([(0, [256, 266]), (30, [242, 242]), (60, [256, 266]), (90, [270, 242]), (120, [256, 266]), (150, [246, 248]), (180, [256, 266])])
-        r = make_kf([(0, 0), (30, -10), (60, 0), (90, 10), (120, 0), (150, -6), (180, 0)])
-        s = make_kf([(0, [100, 100]), (30, [107, 94]), (60, [100, 100]), (90, [107, 94]), (120, [100, 100]), (180, [100, 100])])
+        p = make_kf([
+            (0, [256, 266]), (30, [242, 242]), (60, [256, 266]),
+            (90, [270, 242]), (120, [256, 266]), (150, [246, 248]), (180, [256, 266])
+        ])
+        r = make_kf([
+            (0, 0), (30, -10), (60, 0), (90, 10), (120, 0), (150, -6), (180, 0)
+        ])
+        s = make_kf([
+            (0, [100, 100]), (30, [107, 94]), (60, [100, 100]),
+            (90, [107, 94]), (120, [100, 100]), (180, [100, 100])
+        ])
 
     return {
         "p": p,
@@ -879,7 +936,6 @@ def get_effect_name(eff_id):
 def handle_message(msg):
     chat_id = msg["chat"]["id"]
     user_id = msg.get("from", {}).get("id", chat_id)
-    text = msg.get("text", "")
 
     if not is_authorized(user_id):
         tg_request(
@@ -891,61 +947,61 @@ def handle_message(msg):
         )
         return
 
+    text = msg.get("text", "")
+
     if text.startswith("/start") or text.startswith("/help"):
-        svg_note = "PNG, WEBP, JPG или SVG" if SVG_ENABLED else "PNG, WEBP или JPG"
+        formats_text = "PNG, WEBP, JPG или SVG" if SVG_SUPPORTED else "PNG, WEBP или JPG"
+        welcome_text = (
+            "🔒 <b>Приватный векторный TGS-генератор (Lottie 60 FPS)</b>\n\n"
+            f"Отправьте <b>картинку</b> ({formats_text}) — бот трассирует её в гладкие "
+            "векторные кривые Безье (<code>ty: 4</code>) и создаст нативный стикер "
+            "<code>.tgs</code> (512×512, 60 FPS, ≤ 60 КБ).\n\n"
+            "Доступно <b>50 плавных эффектов</b> (5 страниц) и 2 режима векторизации."
+        )
         tg_request(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "parse_mode": "HTML",
-                "text": (
-                    "🎨 <b>Приватный векторный TGS-генератор (Lottie 60 FPS)</b>
-
-"
-                    f"Отправьте картинку (<b>{svg_note}</b>) — бот "
-                    "трассирует её в гладкие кривые Безье и создаст нативный стикер "
-                    "<code>.tgs</code> (512×512, 60 FPS, ≤ 60 КБ).
-
-"
-                    "Доступно <b>50 плавных эффектов</b> (5 страниц) и 2 режима векторизации."
-                ),
+                "text": welcome_text,
             },
         )
         return
 
     file_id = None
-    orig_name = ""
+    filename = ""
     mime_type = ""
 
     if "photo" in msg and msg["photo"]:
         file_id = msg["photo"][-1]["file_id"]
-        orig_name = "photo.jpg"
+        filename = "photo.jpg"
         mime_type = "image/jpeg"
     elif "document" in msg and msg["document"]:
         doc = msg["document"]
         mime_type = doc.get("mime_type", "")
-        orig_name = doc.get("file_name", "")
-        fname_low = orig_name.lower()
+        filename = doc.get("file_name", "")
+        fname_low = filename.lower()
         if mime_type.startswith("image/") or fname_low.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg")):
             file_id = doc["file_id"]
     elif "sticker" in msg and msg["sticker"]:
         st = msg["sticker"]
         if not st.get("is_animated") and not st.get("is_video"):
             file_id = st["file_id"]
-            orig_name = "sticker.webp"
+            filename = "sticker.webp"
             mime_type = "image/webp"
 
     if file_id:
         wait_msg = tg_request(
             "sendMessage",
-            {"chat_id": chat_id, "text": "⏳ Загружаю и подготавливаю изображение..."},
+            {"chat_id": chat_id, "text": "⏳ Загружаю и проверяю изображение..."},
         )
         msg_id = wait_msg["result"]["message_id"]
         try:
             raw_bytes = tg_download_file(file_id)
-            img_bytes, detected_fmt = normalize_input_image(
-                raw_bytes, filename=orig_name, mime_type=mime_type
-            )
+            img_bytes = normalize_input_image(raw_bytes, filename=filename, mime_type=mime_type)
+
+            test_im = Image.open(io.BytesIO(img_bytes))
+            test_im.verify()
 
             USER_IMAGES[user_id] = img_bytes
             USER_PAGE[user_id] = 0
@@ -957,11 +1013,7 @@ def handle_message(msg):
                     "chat_id": chat_id,
                     "message_id": msg_id,
                     "parse_mode": "HTML",
-                    "text": (
-                        f"✅ <b>Картинка готова!</b> (формат: <code>{detected_fmt}</code>)
-"
-                        "Выберите любой из <b>50 эффектов</b> (60 FPS):"
-                    ),
+                    "text": "✅ <b>Картинка готова!</b>\nВыберите любой из <b>50 эффектов</b> (60 FPS):",
                     "reply_markup": build_keyboard(0, q_mode),
                 },
             )
@@ -980,7 +1032,7 @@ def handle_message(msg):
             {
                 "chat_id": chat_id,
                 "parse_mode": "HTML",
-                "text": "📎 Пришлите изображение (<b>PNG</b>, <b>WEBP</b> или <b>JPG</b>), чтобы превратить его в <code>.tgs</code> стикер.",
+                "text": "📎 Пришлите <b>изображение</b> (PNG, WEBP, JPG или SVG), чтобы превратить его в векторный <code>.tgs</code> стикер.",
             },
         )
 
@@ -1074,18 +1126,17 @@ def handle_callback(cb):
             except Exception:
                 pass
 
+            caption_text = (
+                f"✨ <b>Векторный TGS готов!</b>\n"
+                f"🎬 Эффект: <b>{eff_name}</b> (60 FPS)\n"
+                f"📦 Размер: <b>{size_kb} КБ</b> (нативный вектор Lottie)"
+            )
             tg_request(
                 "sendDocument",
                 data={
                     "chat_id": chat_id,
                     "parse_mode": "HTML",
-                    "caption": (
-                        f"✨ <b>Векторный TGS готов!</b>
-"
-                        f"🎬 Эффект: <b>{eff_name}</b> (60 FPS)
-"
-                        f"📦 Размер: <b>{size_kb} КБ</b> (нативный вектор Lottie)"
-                    ),
+                    "caption": caption_text,
                 },
                 files={
                     "document": (f"sticker_{eff_id}.tgs", tgs_bytes, "application/x-tgsticker")
@@ -1099,18 +1150,19 @@ def handle_callback(cb):
 
 
 def main():
+    start_health_server()
     if not BOT_TOKEN:
-        print("ERROR: BOT_TOKEN is not set in environment variables.", flush=True)
+        print("ERROR: BOT_TOKEN is not set in environment variables.")
         while True:
             time.sleep(60)
 
     try:
         tg_request("deleteWebhook", {"drop_pending_updates": False})
     except Exception as e:
-        print(f"Webhook clear note: {e}", flush=True)
+        print(f"Webhook clear note: {e}")
 
     offset = 0
-    print(f"Private bot started polling (allowed={sorted(ALLOWED_USERS)}, svg={SVG_ENABLED})...", flush=True)
+    print(f"Private bot started polling (50 effects, SVG={SVG_SUPPORTED})...")
     while True:
         try:
             res = tg_request("getUpdates", {"offset": offset, "timeout": 25}, retries=1)
@@ -1122,9 +1174,9 @@ def main():
                     elif "callback_query" in upd:
                         handle_callback(upd["callback_query"])
                 except Exception as inner_err:
-                    print(f"Update handler error: {inner_err}", flush=True)
+                    print(f"Update handler error: {inner_err}")
         except Exception as e:
-            print(f"Polling error: {e}", flush=True)
+            print(f"Polling error: {e}")
             time.sleep(3)
 
 
