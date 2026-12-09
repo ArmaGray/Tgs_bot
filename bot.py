@@ -12,45 +12,20 @@ import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+# ---------------------------------------------------------
+# 1. START RENDER HEALTHCHECK SERVER IMMEDIATELY
+# ---------------------------------------------------------
 PORT = int(os.environ.get("PORT", "10000"))
-MAX_TGS_BYTES = 60 * 1024  # 60 KB strict Telegram limit
-
-DEFAULT_ALLOWED_IDS = {473133388, 6829293240}
-_env_allowed = os.environ.get("ALLOWED_USERS", "").strip()
-if _env_allowed:
-    ALLOWED_USERS = {
-        int(x.strip()) for x in _env_allowed.split(",") if x.strip().isdigit()
-    } | DEFAULT_ALLOWED_IDS
-else:
-    ALLOWED_USERS = set(DEFAULT_ALLOWED_IDS)
-
-USER_IMAGES = {}
-USER_MODES = {}
-USER_PAGE = {}
-VECTOR_CACHE = {}
-
-SVG_SUPPORTED = False
-try:
-    import cairosvg  # type: ignore
-    SVG_SUPPORTED = True
-except Exception:
-    SVG_SUPPORTED = False
-
-from PIL import Image
+SVG_ENABLED = False
 
 
-# ---------------------------------------------------------
-# 1. RENDER HEALTHCHECK SERVER (INSTANT STARTUP)
-# ---------------------------------------------------------
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        svg_flag = "ON" if SVG_SUPPORTED else "OFF"
-        msg = f"OK - Private Vector Lottie TGS Bot (50 Effects | SVG:{svg_flag})"
-        self.wfile.write(msg.encode("utf-8"))
+        status = f"OK - Private Vector TGS Bot (50 Effects, SVG:{'ON' if SVG_ENABLED else 'OFF'})"
+        self.wfile.write(status.encode("utf-8"))
 
     def do_HEAD(self):
         self.send_response(200)
@@ -66,13 +41,50 @@ def start_health_server():
     t.start()
 
 
+start_health_server()
+
 # ---------------------------------------------------------
-# 2. TELEGRAM BOT API CLIENT
+# 2. SAFE OPTIONAL IMPORTS (PILLOW & CAIROSVG)
 # ---------------------------------------------------------
+from PIL import Image
+
+try:
+    import cairosvg
+    SVG_ENABLED = True
+except Exception:
+    cairosvg = None
+    SVG_ENABLED = False
+
+# ---------------------------------------------------------
+# 3. CONFIGURATION & ACCESS CONTROL
+# ---------------------------------------------------------
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+MAX_TGS_BYTES = 60 * 1024  # 60 KB strict Telegram limit
+
+DEFAULT_ALLOWED_IDS = {473133388, 6829293240}
+env_allowed = os.environ.get("ALLOWED_USERS", "").strip()
+if env_allowed:
+    ALLOWED_USERS = set(DEFAULT_ALLOWED_IDS)
+    for item in env_allowed.split(","):
+        item = item.strip()
+        if item.isdigit():
+            ALLOWED_USERS.add(int(item))
+else:
+    ALLOWED_USERS = set(DEFAULT_ALLOWED_IDS)
+
+USER_IMAGES = {}
+USER_MODES = {}
+USER_PAGE = {}
+VECTOR_CACHE = {}
+
+
 def is_authorized(user_id):
     return user_id in ALLOWED_USERS
 
 
+# ---------------------------------------------------------
+# 4. TELEGRAM BOT API CLIENT
+# ---------------------------------------------------------
 def tg_request(method, data=None, files=None, retries=2):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     last_err = None
@@ -155,23 +167,32 @@ def tg_download_file(file_id):
 def normalize_input_image(raw_bytes, filename="", mime_type=""):
     fname_low = (filename or "").lower()
     mime_low = (mime_type or "").lower()
-    head = raw_bytes[:300].lstrip()
+    head = raw_bytes[:512].lstrip()
+
     is_svg = (
         fname_low.endswith(".svg")
         or "svg" in mime_low
         or head.startswith(b"<svg")
-        or (head.startswith(b"<?xml") and b"<svg" in raw_bytes[:1024].lower())
+        or (head.startswith(b"<?xml") and b"<svg" in raw_bytes[:2048].lower())
     )
+
     if is_svg:
-        if not SVG_SUPPORTED:
-            raise RuntimeError("SVG недоступен на сервере (нет libcairo2). Отправьте PNG или WEBP.")
+        if not SVG_ENABLED or cairosvg is None:
+            raise RuntimeError(
+                "Сервер Render запущен без системной библиотеки libcairo2 для SVG. "
+                "Отправьте картинку в формате PNG или WEBP."
+            )
         png_bytes = cairosvg.svg2png(bytestring=raw_bytes, output_width=512, output_height=512)
         return png_bytes
-    return raw_bytes
+
+    im = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+    out = io.BytesIO()
+    im.save(out, format="PNG")
+    return out.getvalue()
 
 
 # ---------------------------------------------------------
-# 3. HIGH-QUALITY VECTOR TRACER (MARCHING SQUARES + RDP + BEZIER)
+# 5. VECTOR TRACER (MARCHING SQUARES + RDP + BEZIER)
 # ---------------------------------------------------------
 def rdp_simplify(points, epsilon):
     if len(points) < 3:
@@ -490,7 +511,7 @@ def vectorize_image_to_lottie_shapes(img_bytes, n_colors=12, grid_size=160, epsi
 
 
 # ---------------------------------------------------------
-# 4. 50 SMOOTH 60 FPS LOTTIE ANIMATION PRESETS (BEZIER)
+# 6. 50 SMOOTH 60 FPS LOTTIE ANIMATION PRESETS (BEZIER)
 # ---------------------------------------------------------
 EFFECTS = [
     ("pulse", "💓 Пульс"),
@@ -612,6 +633,7 @@ def get_transform_for_effect(eff_id):
             (0, [92, 92]), (45, [113, 113]), (90, [92, 92]),
             (135, [113, 113]), (180, [92, 92])
         ])
+
     elif eff_id == "float":
         p = make_kf([(0, [256, 268]), (90, [256, 240]), (180, [256, 268])])
     elif eff_id == "hover_soft":
@@ -669,6 +691,7 @@ def get_transform_for_effect(eff_id):
             (0, [112, 88]), (45, [92, 108]), (90, [112, 88]),
             (135, [92, 108]), (180, [112, 88])
         ])
+
     elif eff_id == "wobble":
         r = make_kf([(0, 0), (45, -10), (90, 0), (135, 10), (180, 0)])
         p = make_kf([(0, [256, 256]), (45, [242, 256]), (90, [256, 256]), (135, [270, 256]), (180, [256, 256])])
@@ -731,6 +754,7 @@ def get_transform_for_effect(eff_id):
         r = make_kf([
             (0, 0), (25, -6), (45, 6), (65, -6), (85, 6), (105, -3), (125, 0), (180, 0)
         ])
+
     elif eff_id == "spin_cw":
         r = make_kf([(0, 0), (180, 360)], linear=True)
     elif eff_id == "spin_ccw":
@@ -748,7 +772,10 @@ def get_transform_for_effect(eff_id):
     elif eff_id == "flip_v":
         s = make_kf([(0, [100, 100]), (45, [100, 0]), (90, [100, -100]), (135, [100, 0]), (180, [100, 100])])
     elif eff_id == "coin_flip":
-        s = make_kf([(0, [100, 100]), (30, [0, 100]), (60, [-100, 100]), (90, [0, 100]), (120, [100, 100]), (180, [100, 100])])
+        s = make_kf([
+            (0, [100, 100]), (30, [0, 100]), (60, [-100, 100]),
+            (90, [0, 100]), (120, [100, 100]), (180, [100, 100])
+        ])
         p = make_kf([(0, [256, 266]), (60, [256, 232]), (120, [256, 266]), (180, [256, 266])])
     elif eff_id == "orbit":
         pts = []
@@ -764,6 +791,7 @@ def get_transform_for_effect(eff_id):
             ang = (i / 12.0) * 2.0 * math.pi
             pts.append((t, [round(256 + 24 * math.sin(ang), 1), round(256 + 12 * math.sin(2 * ang), 1)]))
         p = make_kf(pts)
+
     elif eff_id == "slide_lr":
         p = make_kf([(0, [232, 256]), (90, [280, 256]), (180, [232, 256])])
     elif eff_id == "slide_ud":
@@ -896,7 +924,7 @@ def generate_tgs_sticker(img_bytes, eff_id, quality_mode="ultra"):
 
 
 # ---------------------------------------------------------
-# 5. INLINE KEYBOARD & BOT HANDLERS
+# 7. INLINE KEYBOARD & BOT HANDLERS
 # ---------------------------------------------------------
 def build_keyboard(page=0, quality_mode="ultra"):
     per_page = 10
@@ -936,6 +964,7 @@ def get_effect_name(eff_id):
 def handle_message(msg):
     chat_id = msg["chat"]["id"]
     user_id = msg.get("from", {}).get("id", chat_id)
+    text = msg.get("text", "")
 
     if not is_authorized(user_id):
         tg_request(
@@ -947,23 +976,20 @@ def handle_message(msg):
         )
         return
 
-    text = msg.get("text", "")
-
     if text.startswith("/start") or text.startswith("/help"):
-        formats_text = "PNG, WEBP, JPG или SVG" if SVG_SUPPORTED else "PNG, WEBP или JPG"
-        welcome_text = (
-            "🔒 <b>Приватный векторный TGS-генератор (Lottie 60 FPS)</b>\n\n"
-            f"Отправьте <b>картинку</b> ({formats_text}) — бот трассирует её в гладкие "
-            "векторные кривые Безье (<code>ty: 4</code>) и создаст нативный стикер "
-            "<code>.tgs</code> (512×512, 60 FPS, ≤ 60 КБ).\n\n"
-            "Доступно <b>50 плавных эффектов</b> (5 страниц) и 2 режима векторизации."
-        )
+        svg_note = "PNG, WEBP, JPG или SVG" if SVG_ENABLED else "PNG, WEBP или JPG"
         tg_request(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "parse_mode": "HTML",
-                "text": welcome_text,
+                "text": (
+                    "🔒 <b>Приватный векторный TGS-генератор (Lottie 60 FPS)</b>\n\n"
+                    f"Отправьте <b>картинку</b> ({svg_note}) — бот "
+                    "трассирует её в гладкие векторные кривые Безье (<code>ty: 4</code>) "
+                    "и создаст нативный стикер <code>.tgs</code> (512×512, 60 FPS, ≤ 60 КБ).\n\n"
+                    "Доступно <b>50 плавных эффектов</b> (5 страниц) и 2 режима векторизации."
+                ),
             },
         )
         return
@@ -981,7 +1007,11 @@ def handle_message(msg):
         mime_type = doc.get("mime_type", "")
         filename = doc.get("file_name", "")
         fname_low = filename.lower()
-        if mime_type.startswith("image/") or fname_low.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg")):
+        if (
+            mime_type.startswith("image/")
+            or "svg" in mime_type.lower()
+            or fname_low.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg"))
+        ):
             file_id = doc["file_id"]
     elif "sticker" in msg and msg["sticker"]:
         st = msg["sticker"]
@@ -993,17 +1023,14 @@ def handle_message(msg):
     if file_id:
         wait_msg = tg_request(
             "sendMessage",
-            {"chat_id": chat_id, "text": "⏳ Загружаю и проверяю изображение..."},
+            {"chat_id": chat_id, "text": "⏳ Загружаю и подготавливаю изображение..."},
         )
         msg_id = wait_msg["result"]["message_id"]
         try:
             raw_bytes = tg_download_file(file_id)
-            img_bytes = normalize_input_image(raw_bytes, filename=filename, mime_type=mime_type)
+            png_bytes = normalize_input_image(raw_bytes, filename=filename, mime_type=mime_type)
 
-            test_im = Image.open(io.BytesIO(img_bytes))
-            test_im.verify()
-
-            USER_IMAGES[user_id] = img_bytes
+            USER_IMAGES[user_id] = png_bytes
             USER_PAGE[user_id] = 0
             q_mode = USER_MODES.setdefault(user_id, "ultra")
 
@@ -1023,16 +1050,17 @@ def handle_message(msg):
                 {
                     "chat_id": chat_id,
                     "message_id": msg_id,
-                    "text": f"❌ Не удалось обработать изображение: {e}",
+                    "text": f"❌ Не удалось обработать файл: {e}",
                 },
             )
     else:
+        formats = "PNG, WEBP, JPG или SVG" if SVG_ENABLED else "PNG, WEBP или JPG"
         tg_request(
             "sendMessage",
             {
                 "chat_id": chat_id,
                 "parse_mode": "HTML",
-                "text": "📎 Пришлите <b>изображение</b> (PNG, WEBP, JPG или SVG), чтобы превратить его в векторный <code>.tgs</code> стикер.",
+                "text": f"📎 Пришлите <b>изображение</b> ({formats}), чтобы превратить его в векторный <code>.tgs</code> стикер.",
             },
         )
 
@@ -1126,17 +1154,16 @@ def handle_callback(cb):
             except Exception:
                 pass
 
-            caption_text = (
-                f"✨ <b>Векторный TGS готов!</b>\n"
-                f"🎬 Эффект: <b>{eff_name}</b> (60 FPS)\n"
-                f"📦 Размер: <b>{size_kb} КБ</b> (нативный вектор Lottie)"
-            )
             tg_request(
                 "sendDocument",
                 data={
                     "chat_id": chat_id,
                     "parse_mode": "HTML",
-                    "caption": caption_text,
+                    "caption": (
+                        f"✨ <b>Векторный TGS готов!</b>\n"
+                        f"🎬 Эффект: <b>{eff_name}</b> (60 FPS)\n"
+                        f"📦 Размер: <b>{size_kb} КБ</b> (нативный вектор Lottie)"
+                    ),
                 },
                 files={
                     "document": (f"sticker_{eff_id}.tgs", tgs_bytes, "application/x-tgsticker")
@@ -1150,7 +1177,6 @@ def handle_callback(cb):
 
 
 def main():
-    start_health_server()
     if not BOT_TOKEN:
         print("ERROR: BOT_TOKEN is not set in environment variables.")
         while True:
@@ -1162,7 +1188,7 @@ def main():
         print(f"Webhook clear note: {e}")
 
     offset = 0
-    print(f"Private bot started polling (50 effects, SVG={SVG_SUPPORTED})...")
+    print(f"Private bot started polling (50 effects, SVG={SVG_ENABLED})...")
     while True:
         try:
             res = tg_request("getUpdates", {"offset": offset, "timeout": 25}, retries=1)
