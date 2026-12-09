@@ -4,8 +4,6 @@ import gzip
 import json
 import asyncio
 import logging
-from typing import List, Tuple, Dict, Any
-
 import numpy as np
 import cv2
 from PIL import Image, ImageEnhance, ImageOps
@@ -21,323 +19,327 @@ from aiogram.types import (
 )
 from aiogram.filters import CommandStart
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-user_settings: Dict[int, Dict[str, Any]] = {}
-user_last_media: Dict[int, Tuple[bytes, str]] = {}
+USER_CACHE = {}
+USER_SETTINGS = {}
+
+DEFAULT_SETTINGS = {
+    "mode": "pixel",      # "pixel" или "smooth"
+    "contrast": "high",   # "high" или "normal"
+    "grid": 28,           # 16, 24, 28, 36
+}
 
 
-def get_settings(user_id: int) -> Dict[str, Any]:
-    if user_id not in user_settings:
-        user_settings[user_id] = {
-            "mode": "pixel",
-            "contrast": "high",
-            "grid": 28,
-        }
-    return user_settings[user_id]
+def get_settings(user_id: int) -> dict:
+    if user_id not in USER_SETTINGS:
+        USER_SETTINGS[user_id] = DEFAULT_SETTINGS.copy()
+    return USER_SETTINGS[user_id]
 
 
-def build_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    cfg = get_settings(user_id)
-    mode = cfg["mode"]
-    contrast = cfg["contrast"]
-    grid = cfg["grid"]
+def build_keyboard(settings: dict) -> InlineKeyboardMarkup:
+    is_pixel = settings["mode"] == "pixel"
+    is_high = settings["contrast"] == "high"
+    grid = settings["grid"]
 
-    row1 = [
-        InlineKeyboardButton(
-            text=("✅ Пиксель-арт" if mode == "pixel" else "Пиксель-арт"),
-            callback_data="set_mode:pixel",
-        ),
-        InlineKeyboardButton(
-            text=("✅ Плавный" if mode == "smooth" else "Плавный"),
-            callback_data="set_mode:smooth",
-        ),
-    ]
-    row2 = [
-        InlineKeyboardButton(
-            text=("✅ Обычный контр." if contrast == "normal" else "Обычный контр."),
-            callback_data="set_contrast:normal",
-        ),
-        InlineKeyboardButton(
-            text=("✅ Высокий контр." if contrast == "high" else "Высокий контр."),
-            callback_data="set_contrast:high",
-        ),
-    ]
-    rows = [row1, row2]
-    if mode == "pixel":
-        row3 = [
+    rows = [
+        [
             InlineKeyboardButton(
-                text=(f"✅ {g}x{g}" if grid == g else f"{g}x{g}"),
-                callback_data=f"set_grid:{g}",
+                text=("✅ Пиксель-арт" if is_pixel else "Пиксель-арт"),
+                callback_data="set_mode:pixel",
+            ),
+            InlineKeyboardButton(
+                text=("✅ Плавный" if not is_pixel else "Плавный"),
+                callback_data="set_mode:smooth",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=("✅ Обычный контр." if not is_high else "Обычный контр."),
+                callback_data="set_contrast:normal",
+            ),
+            InlineKeyboardButton(
+                text=("✅ Высокий контр." if is_high else "Высокий контр."),
+                callback_data="set_contrast:high",
+            ),
+        ],
+    ]
+
+    if is_pixel:
+        grid_row = []
+        for g in [16, 24, 28, 36]:
+            label = f"✅ {g}x{g}" if grid == g else f"{g}x{g}"
+            grid_row.append(
+                InlineKeyboardButton(text=label, callback_data=f"set_grid:{g}")
             )
-            for g in (16, 24, 28, 36)
-        ]
-        rows.append(row3)
+        rows.append(grid_row)
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def remove_outer_black_background(rgba: np.ndarray) -> np.ndarray:
-    alpha = rgba[:, :, 3]
-    if np.any(alpha < 250):
-        return rgba
+def extract_frames(file_bytes: bytes, is_video: bool = False):
+    frames = []
+    durations = []
 
-    h, w = rgba.shape[:2]
-    rgb = rgba[:, :, :3].copy()
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-
-    # Проверяем, темные ли углы кадра
-    corners = [gray[0, 0], gray[0, w - 1], gray[h - 1, 0], gray[h - 1, w - 1]]
-    if np.mean(corners) > 55:
-        return rgba
-
-    # Заливка строго от внешних границ (внутренние черные глаза/контуры не трогаем)
-    mask = np.zeros((h + 2, w + 2), np.uint8)
-    ff_img = gray.copy()
-    lo_diff = 35
-    up_diff = 35
-
-    seeds = []
-    for x in range(w):
-        if gray[0, x] < 55:
-            seeds.append((x, 0))
-        if gray[h - 1, x] < 55:
-            seeds.append((x, h - 1))
-    for y in range(h):
-        if gray[y, 0] < 55:
-            seeds.append((0, y))
-        if gray[y, w - 1] < 55:
-            seeds.append((w - 1, y))
-
-    for sx, sy in seeds:
-        if mask[sy + 1, sx + 1] == 0:
-            cv2.floodFill(
-                ff_img,
-                mask,
-                (sx, sy),
-                255,
-                loDiff=(lo_diff,),
-                upDiff=(up_diff,),
-                flags=cv2.FLOODFILL_MASK_ONLY | (255 << 8),
-            )
-
-    bg_mask = mask[1:-1, 1:-1] > 0
-    # Мягкое расширение границы фона на 1 пиксель против темного ореола
-    kernel = np.ones((2, 2), np.uint8)
-    bg_mask = cv2.dilate(bg_mask.astype(np.uint8), kernel, iterations=1) > 0
-
-    out = rgba.copy()
-    out[bg_mask, 3] = 0
-    return out
-
-
-def enhance_contrast_and_colors(img: Image.Image, contrast_mode: str) -> Image.Image:
-    r, g, b, a = img.split()
-    rgb = Image.merge("RGB", (r, g, b))
-
-    if contrast_mode == "high":
-        rgb = ImageOps.autocontrast(rgb, cutoff=2)
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.55)
-        rgb = ImageEnhance.Color(rgb).enhance(1.35)
-        rgb = ImageEnhance.Sharpness(rgb).enhance(1.4)
-
-        arr = np.array(rgb, dtype=np.float32)
-        # Углубляем темные контуры и глаза, осветляем светлые участки
-        lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
-        dark_mask = lum < 95
-        arr[dark_mask] *= 0.45
-        light_mask = lum > 195
-        arr[light_mask] = np.clip(arr[light_mask] * 1.12 + 12, 0, 255)
-        rgb = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
-    else:
-        rgb = ImageEnhance.Contrast(rgb).enhance(1.15)
-        rgb = ImageEnhance.Color(rgb).enhance(1.15)
-
-    r2, g2, b2 = rgb.split()
-    return Image.merge("RGBA", (r2, g2, b2, a))
-
-
-def extract_frames(data: bytes, filename: str) -> Tuple[List[Image.Image], List[int]]:
-    frames: List[Image.Image] = []
-    durations: List[int] = []
-
-    is_video = filename.lower().endswith((".mp4", ".webm", ".mov"))
-    if not is_video:
-        try:
-            im = Image.open(io.BytesIO(data))
-            n_frames = getattr(im, "n_frames", 1)
-            for idx in range(n_frames):
-                im.seek(idx)
-                dur = int(im.info.get("duration", 90))
-                if dur < 20:
-                    dur = 90
-                rgba = im.convert("RGBA")
-                arr = remove_outer_black_background(np.array(rgba))
-                frames.append(Image.fromarray(arr))
-                durations.append(dur)
-            if frames:
-                return frames, durations
-        except Exception:
-            pass
-
-    # Fallback для MP4/WebM (когда GIF отправлен из галереи)
-    tmp_path = f"/tmp/in_{os.getpid()}_{id(data)}.mp4"
-    with open(tmp_path, "wb") as f:
-        f.write(data)
-    try:
+    if is_video:
+        tmp_path = "/tmp/input_anim.mp4"
+        with open(tmp_path, "wb") as f:
+            f.write(file_bytes)
         cap = cv2.VideoCapture(tmp_path)
         fps = cap.get(cv2.CAP_PROP_FPS)
-        if not fps or fps <= 1 or fps > 120:
+        if not fps or fps <= 0 or fps > 120:
             fps = 15.0
-        frame_dur = max(30, int(round(1000.0 / fps)))
+        frame_dur = int(round(1000.0 / fps))
+
         while True:
-            ret, bgr = cap.read()
+            ret, frame_bgr = cap.read()
             if not ret:
                 break
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            alpha = np.full((rgb.shape[0], rgb.shape[1], 1), 255, dtype=np.uint8)
-            rgba = np.concatenate([rgb, alpha], axis=2)
-            rgba = remove_outer_black_background(rgba)
-            frames.append(Image.fromarray(rgba))
+            frame_rgba = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGBA)
+            frames.append(Image.fromarray(frame_rgba))
             durations.append(frame_dur)
         cap.release()
-    finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+    else:
+        im = Image.open(io.BytesIO(file_bytes))
+        try:
+            while True:
+                dur = im.info.get("duration", 100)
+                if dur <= 0:
+                    dur = 100
+                rgba = im.convert("RGBA")
+                frames.append(rgba)
+                durations.append(int(dur))
+                im.seek(im.tell() + 1)
+        except EOFError:
+            pass
+
+    if not frames:
+        return [], []
+
+    # Ограничиваем до 30 кадров для стабильности и укладки в 64 КБ
+    if len(frames) > 30:
+        step = len(frames) / 30.0
+        new_frames = []
+        new_durations = []
+        for i in range(30):
+            idx = int(i * step)
+            next_idx = int((i + 1) * step)
+            new_frames.append(frames[idx])
+            new_durations.append(sum(durations[idx:max(idx + 1, next_idx)]))
+        frames, durations = new_frames, new_durations
 
     return frames, durations
 
 
-def crop_to_content(frames: List[Image.Image]) -> List[Image.Image]:
-    min_x, min_y = 10**9, 10**9
-    max_x, max_y = 0, 0
-    found = False
-    for fr in frames:
-        arr = np.array(fr)
-        ys, xs = np.where(arr[:, :, 3] > 20)
-        if len(xs) > 0:
-            found = True
-            min_x = min(min_x, int(xs.min()))
-            min_y = min(min_y, int(ys.min()))
-            max_x = max(max_x, int(xs.max()))
-            max_y = max(max_y, int(ys.max()))
-    if not found:
+def remove_outer_black_background(img_rgba: Image.Image) -> Image.Image:
+    arr = np.array(img_rgba)
+    alpha = arr[:, :, 3]
+
+    # Если уже есть прозрачный фон (хотя бы 10% прозрачных пикселей), не трогаем
+    if np.mean(alpha < 128) > 0.10:
+        return img_rgba
+
+    h, w = arr.shape[:2]
+    rgb = arr[:, :, :3]
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+
+    # Проверяем углы: если фон тёмный (после пережатия GIF в MP4 Телеграмом)
+    corners = [gray[0, 0], gray[0, w - 1], gray[h - 1, 0], gray[h - 1, w - 1]]
+    if np.mean(corners) > 55:
+        return img_rgba
+
+    # Заливка floodFill только от внешних границ, чтобы не задеть глаза/контур внутри
+    mask = np.zeros((h + 2, w + 2), np.uint8)
+    visited = np.zeros((h, w), np.uint8)
+
+    tolerance = 42
+    seeds = []
+    for x in range(w):
+        seeds.append((x, 0))
+        seeds.append((x, h - 1))
+    for y in range(h):
+        seeds.append((0, y))
+        seeds.append((w - 1, y))
+
+    for sx, sy in seeds:
+        if gray[sy, sx] <= 55 and visited[sy, sx] == 0:
+            ff_mask = np.zeros((h + 2, w + 2), np.uint8)
+            cv2.floodFill(
+                gray.copy(),
+                ff_mask,
+                (sx, sy),
+                255,
+                loDiff=tolerance,
+                upDiff=tolerance,
+                flags=4 | (255 << 8) | cv2.FLOODFILL_MASK_ONLY,
+            )
+            region = ff_mask[1:-1, 1:-1] > 0
+            visited[region] = 255
+
+    # Если вырезалось больше 95% кадра — отменяем, чтобы не получить пустой стикер
+    if np.mean(visited > 0) > 0.95:
+        return img_rgba
+
+    out = arr.copy()
+    out[visited > 0, 3] = 0
+    return Image.fromarray(out)
+
+
+def crop_to_content(frames: list[Image.Image]) -> list[Image.Image]:
+    bbox = None
+    for f in frames:
+        b = f.getbbox()
+        if b:
+            if bbox is None:
+                bbox = list(b)
+            else:
+                bbox[0] = min(bbox[0], b[0])
+                bbox[1] = min(bbox[1], b[1])
+                bbox[2] = max(bbox[2], b[2])
+                bbox[3] = max(bbox[3], b[3])
+
+    if not bbox:
         return frames
 
-    pad = 2
-    w, h = frames[0].size
-    min_x = max(0, min_x - pad)
-    min_y = max(0, min_y - pad)
-    max_x = min(w - 1, max_x + pad)
-    max_y = min(h - 1, max_y + pad)
+    # Делаем квадратный кроп с небольшим отступом
+    w = bbox[2] - bbox[0]
+    h = bbox[3] - bbox[1]
+    side = max(w, h)
+    pad = int(side * 0.06)
+    cx = (bbox[0] + bbox[2]) // 2
+    cy = (bbox[1] + bbox[3]) // 2
+    half = side // 2 + pad
 
-    cw = max_x - min_x + 1
-    ch = max_y - min_y + 1
-    side = max(cw, ch)
+    res = []
+    for f in frames:
+        canvas = Image.new("RGBA", (half * 2, half * 2), (0, 0, 0, 0))
+        paste_x = half - cx
+        paste_y = half - cy
+        canvas.paste(f, (paste_x, paste_y))
+        res.append(canvas)
+    return res
 
-    out = []
-    for fr in frames:
-        cropped = fr.crop((min_x, min_y, max_x + 1, max_y + 1))
-        square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-        ox = (side - cw) // 2
-        oy = (side - ch) // 2
-        square.paste(cropped, (ox, oy))
-        out.append(square)
+
+def apply_contrast(img_rgba: Image.Image, contrast_mode: str) -> Image.Image:
+    r, g, b, a = img_rgba.split()
+    rgb = Image.merge("RGB", (r, g, b))
+    if contrast_mode == "high":
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.55)
+        rgb = ImageEnhance.Color(rgb).enhance(1.30)
+        rgb = ImageEnhance.Sharpness(rgb).enhance(1.40)
+    else:
+        rgb = ImageEnhance.Contrast(rgb).enhance(1.12)
+        rgb = ImageEnhance.Color(rgb).enhance(1.10)
+    r2, g2, b2 = rgb.split()
+    return Image.merge("RGBA", (r2, g2, b2, a))
+
+
+def quantize_rgba(img_rgba: Image.Image, num_colors: int) -> np.ndarray:
+    arr = np.array(img_rgba)
+    alpha = arr[:, :, 3]
+    mask = alpha >= 100
+
+    out = np.zeros_like(arr)
+    if not np.any(mask):
+        return out
+
+    rgb_valid = arr[mask][:, :3]
+    pil_strip = Image.fromarray(rgb_valid.reshape(1, -1, 3), mode="RGB")
+    quantized = pil_strip.quantize(colors=num_colors, method=Image.Quantize.MEDIANCUT)
+    palette = quantized.getpalette()
+    indices = np.array(quantized).flatten()
+
+    colors = np.zeros((len(indices), 3), dtype=np.uint8)
+    for idx in np.unique(indices):
+        colors[indices == idx] = [
+            palette[idx * 3],
+            palette[idx * 3 + 1],
+            palette[idx * 3 + 2],
+        ]
+
+    out[mask, :3] = colors
+    out[mask, 3] = 255
     return out
 
 
-def quantize_frame_rgba(img: Image.Image, num_colors: int) -> np.ndarray:
-    arr = np.array(img)
-    alpha = arr[:, :, 3]
-    visible = alpha > 110
-    result = np.zeros_like(arr)
-    if not np.any(visible):
-        return result
+def build_pixel_shapes(rgba_arr: np.ndarray, canvas_size: int = 512) -> list:
+    h, w = rgba_arr.shape[:2]
+    cell_w = canvas_size / w
+    cell_h = canvas_size / h
+    overlap = 0.35
 
-    rgb_vis = arr[visible][:, :3]
-    pil_strip = Image.fromarray(rgb_vis.reshape(-1, 1, 3), mode="RGB")
-    q_strip = pil_strip.quantize(colors=num_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-    q_rgb = np.array(q_strip.convert("RGB")).reshape(-1, 3)
-
-    result[visible, :3] = q_rgb
-    result[visible, 3] = 255
-    return result
-
-
-def build_pixel_shapes_for_frame(q_arr: np.ndarray, scale: float) -> List[Dict[str, Any]]:
-    h, w = q_arr.shape[:2]
     visited = np.zeros((h, w), dtype=bool)
-    alpha = q_arr[:, :, 3] > 0
-
-    # Группируем прямоугольники по цвету, чтобы минимизировать размер JSON/TGS
-    color_rects: Dict[Tuple[int, int, int], List[Tuple[int, int, int, int]]] = {}
+    color_rects = {}
 
     for y in range(h):
         for x in range(w):
-            if not alpha[y, x] or visited[y, x]:
+            if visited[y, x] or rgba_arr[y, x, 3] < 128:
                 continue
-            r, g, b = int(q_arr[y, x, 0]), int(q_arr[y, x, 1]), int(q_arr[y, x, 2])
-            color = (r, g, b)
+            r, g, b = int(rgba_arr[y, x, 0]), int(rgba_arr[y, x, 1]), int(rgba_arr[y, x, 2])
+            color_key = (r, g, b)
 
-            # Расширяем вправо
+            # Расширяем прямоугольник вправо
             rw = 1
             while (
                 x + rw < w
-                and alpha[y, x + rw]
                 and not visited[y, x + rw]
-                and tuple(q_arr[y, x + rw, :3]) == color
+                and rgba_arr[y, x + rw, 3] >= 128
+                and tuple(rgba_arr[y, x + rw, :3]) == color_key
             ):
                 rw += 1
 
-            # Расширяем вниз
+            # Расширяем прямоугольник вниз
             rh = 1
             while y + rh < h:
                 ok = True
                 for dx in range(rw):
                     if (
-                        not alpha[y + rh, x + dx]
-                        or visited[y + rh, x + dx]
-                        or tuple(q_arr[y + rh, x + dx, :3]) != color
+                        visited[y + rh, x + dx]
+                        or rgba_arr[y + rh, x + dx, 3] < 128
+                        or tuple(rgba_arr[y + rh, x + dx, :3]) != color_key
                     ):
                         ok = False
                         break
-                if not ok:
+                if ok:
+                    rh += 1
+                else:
                     break
-                rh += 1
 
             visited[y : y + rh, x : x + rw] = True
-            color_rects.setdefault(color, []).append((x, y, rw, rh))
 
-    shapes: List[Dict[str, Any]] = []
-    # Небольшое перекрытие (0.35 px) убирает микрощели между векторными квадратами в рендерере Telegram
-    bleed = 0.35
+            rect_w = round(rw * cell_w + overlap, 2)
+            rect_h = round(rh * cell_h + overlap, 2)
+            cx = round((x + rw / 2.0) * cell_w, 2)
+            cy = round((y + rh / 2.0) * cell_h, 2)
 
+            if color_key not in color_rects:
+                color_rects[color_key] = []
+            color_rects[color_key].append((cx, cy, rect_w, rect_h))
+
+    # Важно: в Lottie внутри одной группы ("ty": "gr") элементы рендерятся снизу вверх,
+    # поэтому заливка ("ty": "fl") ОБЯЗАТЕЛЬНО должна идти ПОСЛЕ прямоугольников ("ty": "rc")!
+    shapes = []
     for (r, g, b), rects in color_rects.items():
         items = []
-        for x, y, rw, rh in rects:
-            px = round((x + rw / 2.0) * scale, 2)
-            py = round((y + rh / 2.0) * scale, 2)
-            sw = round(rw * scale + bleed, 2)
-            sh = round(rh * scale + bleed, 2)
+        for cx, cy, rw, rh in rects:
             items.append(
                 {
                     "ty": "rc",
-                    "d": 1,
-                    "s": {"a": 0, "k": [sw, sh]},
-                    "p": {"a": 0, "k": [px, py]},
+                    "p": {"a": 0, "k": [cx, cy]},
+                    "s": {"a": 0, "k": [rw, rh]},
                     "r": {"a": 0, "k": 0},
                 }
             )
         items.append(
             {
                 "ty": "fl",
-                "c": {"a": 0, "k": [round(r / 255.0, 4), round(g / 255.0, 4), round(b / 255.0, 4), 1]},
+                "c": {"a": 0, "k": [round(r / 255.0, 3), round(g / 255.0, 3), round(b / 255.0, 3), 1]},
                 "o": {"a": 0, "k": 100},
                 "r": 1,
             }
@@ -357,165 +359,172 @@ def build_pixel_shapes_for_frame(q_arr: np.ndarray, scale: float) -> List[Dict[s
     return shapes
 
 
-def build_smooth_shapes_for_frame(q_arr: np.ndarray, scale: float, eps_factor: float = 0.012) -> List[Dict[str, Any]]:
-    h, w = q_arr.shape[:2]
-    alpha = q_arr[:, :, 3] > 0
-    rgb = q_arr[:, :, :3]
+def build_smooth_shapes(rgba_arr: np.ndarray, canvas_size: int = 512) -> list:
+    h, w = rgba_arr.shape[:2]
+    scale = canvas_size / float(w)
+    alpha_mask = (rgba_arr[:, :, 3] >= 128).astype(np.uint8) * 255
 
-    unique_colors = np.unique(rgb[alpha], axis=0) if np.any(alpha) else []
-    color_areas = []
-    for col in unique_colors:
-        mask = alpha & np.all(rgb == col, axis=2)
-        color_areas.append((int(mask.sum()), tuple(int(c) for c in col), mask))
+    # Собираем уникальные цвета
+    valid = rgba_arr[alpha_mask > 0][:, :3]
+    if len(valid) == 0:
+        return []
+    unique_colors = np.unique(valid, axis=0)
 
-    # Рисуем от крупных пятен к мелким деталям (глаза/контуры поверх)
-    color_areas.sort(key=lambda item: item[0], reverse=True)
-
-    shapes: List[Dict[str, Any]] = []
-    for _, (r, g, b), mask in color_areas:
-        mask_u8 = (mask.astype(np.uint8)) * 255
-        contours, _ = cv2.findContours(mask_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-        path_items = []
-        for cnt in contours:
-            if cv2.contourArea(cnt) < 1.5:
-                continue
-            peri = cv2.arcLength(cnt, True)
-            approx = cv2.approxPolyDP(cnt, eps_factor * peri, True)
-            if len(approx) < 3:
-                continue
-            pts = approx.reshape(-1, 2).astype(np.float32)
-            n = len(pts)
-            verts = []
-            in_t = []
-            out_t = []
-            for i in range(n):
-                p_prev = pts[(i - 1) % n]
-                p_curr = pts[i]
-                p_next = pts[(i + 1) % n]
-                tangent = (p_next - p_prev) * 0.18
-                verts.append([round(float(p_curr[0]) * scale, 2), round(float(p_curr[1]) * scale, 2)])
-                in_t.append([round(float(-tangent[0]) * scale, 2), round(float(-tangent[1]) * scale, 2)])
-                out_t.append([round(float(tangent[0]) * scale, 2), round(float(tangent[1]) * scale, 2)])
-
-            path_items.append(
+    shapes = []
+    # Сначала рисуем силуэт (общую подложку), чтобы не было дыр между цветами
+    contours, _ = cv2.findContours(alpha_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if contours:
+        main_cnt = max(contours, key=cv2.contourArea)
+        eps = 0.008 * cv2.arcLength(main_cnt, True)
+        approx = cv2.approxPolyDP(main_cnt, eps, True)
+        if len(approx) >= 3:
+            pts = [[round(float(p[0][0]) * scale, 1), round(float(p[0][1]) * scale, 1)] for p in approx]
+            # Берём средний цвет края для подложки
+            edge_color = np.median(valid, axis=0)
+            shapes.append(
                 {
-                    "ty": "sh",
-                    "d": 1,
-                    "ks": {
-                        "a": 0,
-                        "k": {
-                            "i": in_t,
-                            "o": out_t,
-                            "v": verts,
-                            "c": True,
+                    "ty": "gr",
+                    "it": [
+                        {
+                            "ty": "sh",
+                            "ks": {"a": 0, "k": {"i": [[0, 0]] * len(pts), "o": [[0, 0]] * len(pts), "v": pts, "c": True}},
                         },
-                    },
+                        {
+                            "ty": "fl",
+                            "c": {
+                                "a": 0,
+                                "k": [
+                                    round(float(edge_color[0]) / 255.0, 3),
+                                    round(float(edge_color[1]) / 255.0, 3),
+                                    round(float(edge_color[2]) / 255.0, 3),
+                                    1,
+                                ],
+                            },
+                            "o": {"a": 0, "k": 100},
+                            "r": 1,
+                        },
+                        {
+                            "ty": "tr",
+                            "p": {"a": 0, "k": [0, 0]},
+                            "a": {"a": 0, "k": [0, 0]},
+                            "s": {"a": 0, "k": [100, 100]},
+                            "r": {"a": 0, "k": 0},
+                            "o": {"a": 0, "k": 100},
+                        },
+                    ],
                 }
             )
 
-        if not path_items:
-            continue
+    # Сортируем цвета от самых больших площадей к мелким деталям (глаза, рот поверх)
+    color_layers = []
+    for col in unique_colors:
+        cmask = (
+            (rgba_arr[:, :, 0] == col[0])
+            & (rgba_arr[:, :, 1] == col[1])
+            & (rgba_arr[:, :, 2] == col[2])
+            & (alpha_mask > 0)
+        ).astype(np.uint8) * 255
+        area = int(np.sum(cmask > 0))
+        color_layers.append((area, col, cmask))
 
-        path_items.append(
-            {
-                "ty": "fl",
-                "c": {"a": 0, "k": [round(r / 255.0, 4), round(g / 255.0, 4), round(b / 255.0, 4), 1]},
-                "o": {"a": 0, "k": 100},
-                "r": 2,
-            }
-        )
-        path_items.append(
-            {
-                "ty": "tr",
-                "p": {"a": 0, "k": [0, 0]},
-                "a": {"a": 0, "k": [0, 0]},
-                "s": {"a": 0, "k": [100, 100]},
-                "r": {"a": 0, "k": 0},
-                "o": {"a": 0, "k": 100},
-            }
-        )
-        shapes.append({"ty": "gr", "it": path_items})
+    color_layers.sort(key=lambda x: x[0], reverse=True)
+
+    for _, col, cmask in color_layers:
+        cnts, _ = cv2.findContours(cmask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        path_items = []
+        for cnt in cnts:
+            if cv2.contourArea(cnt) < 2.0:
+                continue
+            eps = 0.012 * cv2.arcLength(cnt, True)
+            approx = cv2.approxPolyDP(cnt, eps, True)
+            if len(approx) < 3:
+                continue
+            pts = [[round(float(p[0][0]) * scale, 1), round(float(p[0][1]) * scale, 1)] for p in approx]
+            path_items.append(
+                {
+                    "ty": "sh",
+                    "ks": {"a": 0, "k": {"i": [[0, 0]] * len(pts), "o": [[0, 0]] * len(pts), "v": pts, "c": True}},
+                }
+            )
+        if path_items:
+            path_items.append(
+                {
+                    "ty": "fl",
+                    "c": {
+                        "a": 0,
+                        "k": [round(int(col[0]) / 255.0, 3), round(int(col[1]) / 255.0, 3), round(int(col[2]) / 255.0, 3), 1],
+                    },
+                    "o": {"a": 0, "k": 100},
+                    "r": 1,
+                }
+            )
+            path_items.append(
+                {
+                    "ty": "tr",
+                    "p": {"a": 0, "k": [0, 0]},
+                    "a": {"a": 0, "k": [0, 0]},
+                    "s": {"a": 0, "k": [100, 100]},
+                    "r": {"a": 0, "k": 0},
+                    "o": {"a": 0, "k": 100},
+                }
+            )
+            shapes.append({"ty": "gr", "it": path_items})
 
     return shapes
 
 
-def compile_tgs(
-    frames: List[Image.Image],
-    durations_ms: List[int],
-    mode: str,
-    contrast_mode: str,
-    grid_size: int,
-) -> Tuple[bytes, str]:
+def compile_tgs(frames: list[Image.Image], durations: list[int], settings: dict) -> tuple[bytes, str]:
     fps = 60
-    # Ограничиваем слишком длинные гифки до 3 сек (требование Telegram TGS)
-    max_total_ms = 3000
-    selected_frames: List[Image.Image] = []
-    selected_ticks: List[int] = []
-    acc_ms = 0
+    clean_frames = [remove_outer_black_background(f) for f in frames]
+    clean_frames = crop_to_content(clean_frames)
 
-    for fr, dur in zip(frames, durations_ms):
-        if acc_ms >= max_total_ms and len(selected_frames) > 0:
-            break
-        ticks = max(1, int(round((dur / 1000.0) * fps)))
-        if acc_ms + dur > max_total_ms and len(selected_frames) > 0:
-            rem_ms = max_total_ms - acc_ms
-            ticks = max(1, int(round((rem_ms / 1000.0) * fps)))
-        selected_frames.append(fr)
-        selected_ticks.append(ticks)
-        acc_ms += dur
+    mode = settings["mode"]
+    contrast = settings["contrast"]
+    target_grid = settings["grid"]
 
-    total_ticks = max(1, sum(selected_ticks))
-
-    # Набор попыток: от выбранного качества к более компактному, чтобы строго уложиться в 62 КБ (и Telegram показал как стикер, а не файл!)
     if mode == "pixel":
         attempts = [
-            (grid_size, 16),
-            (grid_size, 12),
-            (max(16, int(grid_size * 0.8)), 10),
-            (18, 8),
-            (14, 6),
+            (target_grid, 16),
+            (target_grid, 12),
+            (max(16, target_grid - 8), 12),
+            (16, 8),
         ]
     else:
         attempts = [
-            (128, 16, 0.012),
-            (96, 12, 0.016),
-            (72, 10, 0.022),
-            (56, 8, 0.028),
-            (44, 6, 0.035),
+            (128, 14),
+            (96, 10),
+            (72, 8),
         ]
 
-    best_tgs = b""
+    best_tgs = None
     best_info = ""
 
-    for attempt in attempts:
-        if mode == "pixel":
-            res, n_cols = attempt
-            eps = 0.0
-            resample = Image.Resampling.NEAREST
-        else:
-            res, n_cols, eps = attempt
-            resample = Image.Resampling.LANCZOS
-
-        scale = 512.0 / float(res)
+    for size_px, num_colors in attempts:
         layers = []
-        cur_tick = 0
+        current_tick = 0
 
-        for idx, (fr, ticks) in enumerate(zip(selected_frames, selected_ticks)):
-            resized = fr.resize((res, res), resample=resample)
-            enhanced = enhance_contrast_and_colors(resized, contrast_mode)
-            q_arr = quantize_frame_rgba(enhanced, n_cols)
+        for idx, (frame, dur_ms) in enumerate(zip(clean_frames, durations)):
+            ticks = max(1, int(round((dur_ms / 1000.0) * fps)))
+            ip = current_tick
+            op = current_tick + ticks
+            current_tick = op
+
+            styled = apply_contrast(frame, contrast)
+            resample_method = Image.Resampling.NEAREST if mode == "pixel" else Image.Resampling.LANCZOS
+            small = styled.resize((size_px, size_px), resample_method)
+            q_arr = quantize_rgba(small, num_colors)
 
             if mode == "pixel":
-                shapes = build_pixel_shapes_for_frame(q_arr, scale)
+                shapes = build_pixel_shapes(q_arr, 512)
             else:
-                shapes = build_smooth_shapes_for_frame(q_arr, scale, eps)
+                shapes = build_smooth_shapes(q_arr, 512)
 
             layers.append(
                 {
                     "ddd": 0,
                     "ind": idx + 1,
                     "ty": 4,
-                    "nm": f"f{idx}",
+                    "nm": f"f_{idx}",
                     "sr": 1,
                     "ks": {
                         "o": {"a": 0, "k": 100},
@@ -526,184 +535,150 @@ def compile_tgs(
                     },
                     "ao": 0,
                     "shapes": shapes,
-                    "ip": cur_tick,
-                    "op": cur_tick + ticks,
-                    "st": cur_tick,
+                    "ip": ip,
+                    "op": op,
+                    "st": ip,
                     "bm": 0,
                 }
             )
-            cur_tick += ticks
 
-        lottie_obj = {
-            "tgs": 1,
-            "v": "5.7.4",
+        total_ticks = max(1, current_tick)
+        # Ограничение Telegram TGS: максимум 180 кадров (3 секунды при 60 FPS)
+        if total_ticks > 180:
+            scale_t = 180.0 / total_ticks
+            for lyr in layers:
+                lyr["ip"] = int(round(lyr["ip"] * scale_t))
+                lyr["op"] = max(lyr["ip"] + 1, int(round(lyr["op"] * scale_t)))
+                lyr["st"] = lyr["ip"]
+            total_ticks = max(lyr["op"] for lyr in layers)
+
+        lottie_dict = {
+            "v": "5.5.2",
             "fr": fps,
             "ip": 0,
             "op": total_ticks,
             "w": 512,
             "h": 512,
-            "nm": "Sticker",
+            "nm": "tgs_sticker",
             "ddd": 0,
             "assets": [],
             "layers": layers,
         }
 
-        raw_json = json.dumps(lottie_obj, separators=(",", ":")).encode("utf-8")
-        buf = io.BytesIO()
-        with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9) as gz:
-            gz.write(raw_json)
-        tgs_bytes = buf.getvalue()
+        raw_json = json.dumps(lottie_dict, separators=(",", ":")).encode("utf-8")
+        tgs_bytes = gzip.compress(raw_json, compresslevel=9)
 
-        sec = round(total_ticks / fps, 1)
+        sec = round(total_ticks / float(fps), 1)
         kb = round(len(tgs_bytes) / 1024.0, 1)
-        label_mode = f"Пиксель-арт {res}x{res}" if mode == "pixel" else f"Плавный {res}px"
-        label_c = "Высокий контраст" if contrast_mode == "high" else "Обычный контраст"
-        info = f"Готово! {label_mode}, {n_cols} цв. | {len(selected_frames)} кадр. ({sec} сек) | {kb} КБ | {label_c}"
+        mode_name = f"Пиксель-арт {size_px}x{size_px}" if mode == "pixel" else f"Плавный {size_px}px"
+        c_name = "Высокий контраст" if contrast == "high" else "Обычный контраст"
+        info = f"Готово! {mode_name}, {num_colors} цв. | {len(clean_frames)} кадр. ({sec} сек) | {kb} КБ | {c_name}"
 
         best_tgs = tgs_bytes
         best_info = info
 
-        # Строгий лимит 61.5 КБ (63000 байт), чтобы Telegram гарантированно принял как анимированный стикер, а не документ
-        if len(tgs_bytes) <= 63000:
+        # Держим вес строго до 58 КБ, чтобы Telegram всегда отображал стикер, а не файл
+        if len(tgs_bytes) <= 58 * 1024:
             break
 
     return best_tgs, best_info
 
 
-async def process_and_send(chat_id: int, user_id: int, data: bytes, filename: str) -> None:
-    cfg = get_settings(user_id)
-    loop = asyncio.get_running_loop()
-
-    def _work() -> Tuple[bytes, str]:
-        frames, durations = extract_frames(data, filename)
-        if not frames:
-            raise ValueError("Не удалось извлечь кадры из файла.")
-        frames = crop_to_content(frames)
-        return compile_tgs(
-            frames=frames,
-            durations_ms=durations,
-            mode=cfg["mode"],
-            contrast_mode=cfg["contrast"],
-            grid_size=cfg["grid"],
-        )
-
-    tgs_bytes, caption = await loop.run_in_executor(None, _work)
-
-    await bot.send_message(
-        chat_id=chat_id,
-        text=caption,
-        reply_markup=build_keyboard(user_id),
-    )
-    sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
-    await bot.send_sticker(chat_id=chat_id, sticker=sticker_file)
-
-
 @dp.message(CommandStart())
-async def cmd_start(message: Message) -> None:
-    text = (
-        "Привет! Отправь мне GIF или короткое видео (можно прямо из галереи), "
-        "и я превращу его в анимированный стикер .TGS с прозрачным фоном."
+async def cmd_start(message: Message):
+    await message.answer(
+        "Отправьте GIF-анимацию (из галереи или как файл), и я конвертирую её в векторный стикер .TGS с прозрачным фоном."
     )
-    await message.answer(text, reply_markup=build_keyboard(message.from_user.id))
 
 
-@dp.message(F.animation | F.document | F.video)
-async def handle_media(message: Message) -> None:
-    user_id = message.from_user.id
+@dp.message(F.animation | F.document)
+async def handle_animation(message: Message):
+    is_video = False
     file_id = None
-    filename = "anim.gif"
 
     if message.animation:
         file_id = message.animation.file_id
-        filename = message.animation.file_name or "anim.mp4"
-    elif message.video:
-        file_id = message.video.file_id
-        filename = message.video.file_name or "video.mp4"
+        is_video = True
     elif message.document:
         mime = message.document.mime_type or ""
         fname = (message.document.file_name or "").lower()
-        if "gif" in mime or "video" in mime or fname.endswith((".gif", ".mp4", ".webm")):
+        if "gif" in mime or fname.endswith(".gif"):
             file_id = message.document.file_id
-            filename = message.document.file_name or "doc.gif"
+            is_video = False
+        elif "mp4" in mime or "webm" in mime or fname.endswith((".mp4", ".webm")):
+            file_id = message.document.file_id
+            is_video = True
+        else:
+            await message.answer("Пожалуйста, отправьте файл в формате GIF или MP4.")
+            return
 
-    if not file_id:
-        await message.answer("Отправь, пожалуйста, GIF-анимацию или файл .gif / .mp4.")
+    status_msg = await message.answer("Обрабатываю анимацию...")
+    tg_file = await bot.get_file(file_id)
+    buf = io.BytesIO()
+    await bot.download_file(tg_file.file_path, buf)
+    file_bytes = buf.getvalue()
+
+    USER_CACHE[message.from_user.id] = (file_bytes, is_video)
+    settings = get_settings(message.from_user.id)
+
+    frames, durations = await asyncio.to_thread(extract_frames, file_bytes, is_video)
+    if not frames:
+        await status_msg.edit_text("Не удалось прочитать кадры из файла.")
         return
 
-    wait_msg = await message.answer("Конвертирую в .TGS...")
-    try:
-        tg_file = await bot.get_file(file_id)
-        buf = io.BytesIO()
-        await bot.download_file(tg_file.file_path, buf)
-        raw_bytes = buf.getvalue()
-        user_last_media[user_id] = (raw_bytes, filename)
+    tgs_bytes, info_text = await asyncio.to_thread(compile_tgs, frames, durations, settings)
+    await status_msg.edit_text(info_text, reply_markup=build_keyboard(settings))
 
-        await process_and_send(message.chat.id, user_id, raw_bytes, filename)
-    except Exception as exc:
-        logger.exception("Ошибка конвертации")
-        await message.answer(f"Ошибка при обработке: {exc}")
-    finally:
-        try:
-            await wait_msg.delete()
-        except Exception:
-            pass
+    sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
+    await message.answer_sticker(sticker_file)
 
 
-@dp.callback_query(F.data.startswith(("set_mode:", "set_contrast:", "set_grid:")))
-async def handle_settings_cb(callback: CallbackQuery) -> None:
+@dp.callback_query(F.data.startswith("set_"))
+async def handle_settings_callback(callback: CallbackQuery):
     user_id = callback.from_user.id
-    cfg = get_settings(user_id)
+    if user_id not in USER_CACHE:
+        await callback.answer("Отправьте GIF заново, чтобы применить настройки.", show_alert=True)
+        return
+
     action, val = callback.data.split(":", 1)
+    settings = get_settings(user_id)
 
     if action == "set_mode":
-        cfg["mode"] = val
+        settings["mode"] = val
     elif action == "set_contrast":
-        cfg["contrast"] = val
+        settings["contrast"] = val
     elif action == "set_grid":
-        cfg["grid"] = int(val)
+        settings["grid"] = int(val)
 
-    await callback.answer("Обновляю стикер...")
+    await callback.answer("Пересобираю стикер...")
+    file_bytes, is_video = USER_CACHE[user_id]
+    frames, durations = await asyncio.to_thread(extract_frames, file_bytes, is_video)
+    tgs_bytes, info_text = await asyncio.to_thread(compile_tgs, frames, durations, settings)
 
-    if user_id not in user_last_media:
-        try:
-            await callback.message.edit_reply_markup(reply_markup=build_keyboard(user_id))
-        except Exception:
-            pass
-        return
-
-    raw_bytes, filename = user_last_media[user_id]
-    try:
-        await process_and_send(callback.message.chat.id, user_id, raw_bytes, filename)
-    except Exception as exc:
-        logger.exception("Ошибка пересборки")
-        await callback.message.answer(f"Не удалось пересобрать: {exc}")
+    await callback.message.edit_text(info_text, reply_markup=build_keyboard(settings))
+    sticker_file = BufferedInputFile(tgs_bytes, filename="sticker.tgs")
+    await callback.message.answer_sticker(sticker_file)
 
 
-async def health_check(request: web.Request) -> web.Response:
-    return web.Response(text="OK")
+async def health_check(request):
+    return web.Response(text="Bot is running")
 
 
-async def start_web_server() -> None:
+async def start_web_server():
     app = web.Application()
     app.router.add_get("/", health_check)
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.getenv("PORT", "10000"))
+    port = int(os.environ.get("PORT", 10000))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    logger.info(f"HTTP server started on port {port}")
 
 
-async def main() -> None:
+async def main():
     await start_web_server()
     await bot.delete_webhook(drop_pending_updates=True)
     await asyncio.sleep(2)
-    while True:
-        try:
-            await dp.start_polling(bot)
-        except Exception as e:
-            logger.warning(f"Polling error, retrying in 5s: {e}")
-            await asyncio.sleep(5)
+    await dp.start_polling(bot)
 
 
 if __name__ == "__main__":
