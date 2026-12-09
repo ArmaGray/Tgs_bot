@@ -1,6 +1,5 @@
-numpy
-opencv-python-headless
-Pillow
-python-telegram-bot
-svgpathtools
-cairosvg
+aiogram>=3.4.0
+fonttools>=4.47.0
+numpy>=1.26.0
+pillow>=10.2.0
+pydantic>=2.6.0

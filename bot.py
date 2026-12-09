@@ -1,827 +1,800 @@
-import os
+import asyncio
+import gzip
 import io
 import json
-import gzip
+import logging
 import math
-import time
-import threading
-import urllib.request
-import urllib.parse
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from PIL import Image
+import os
+import re
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    import cairosvg
-except Exception:
-    cairosvg = None
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputSticker,
+    Message,
+)
+from fontTools.pens.recordingPen import RecordingPen
+from fontTools.ttLib import TTFont
 
-# ==========================================
-# 1. МГНОВЕННЫЙ ЗАПУСК HTTP-ПОРТА ДЛЯ RENDER
-# ==========================================
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.end_headers()
-        self.wfile.write(b"OK")
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-    def log_message(self, format, *args):
-        pass
+# ==============================================================================
+# КОНФИГУРАЦИЯ И ПУТИ
+# ==============================================================================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
+FONTS_DIR = Path("fonts")
+FONTS_DIR.mkdir(exist_ok=True)
 
-def start_health_server():
-    port = int(os.environ.get("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    t = threading.Thread(target=server.serve_forever, daemon=True)
-    t.start()
+CANVAS_SIZE = 100  # Требование Telegram для TGS
+FPS = 60
+TOTAL_FRAMES = 180  # 3 секунды при 60 FPS (максимум для Telegram TGS)
 
-start_health_server()
+# ==============================================================================
+# ПАЛИТРЫ, ГРАДИЕНТЫ И ПОЛОСКИ (12 РЕЖИМОВ)
+# ==============================================================================
+COLOR_STYLES: Dict[str, Dict[str, Any]] = {
+    "solid_white": {"name": "Белый (классика)", "type": "solid", "colors": [(1.0, 1.0, 1.0)]},
+    "solid_gold": {"name": "Золото", "type": "solid", "colors": [(1.0, 0.84, 0.0)]},
+    "solid_crimson": {"name": "Алый неон", "type": "solid", "colors": [(1.0, 0.15, 0.35)]},
+    "grad_sunset": {
+        "name": "Градиент: Закат",
+        "type": "linear",
+        "colors": [(1.0, 0.25, 0.45), (1.0, 0.65, 0.1)],
+    },
+    "grad_cyber": {
+        "name": "Градиент: Киберпанк",
+        "type": "linear",
+        "colors": [(0.0, 0.95, 1.0), (0.85, 0.1, 0.95)],
+    },
+    "grad_emerald": {
+        "name": "Градиент: Изумруд",
+        "type": "linear",
+        "colors": [(0.1, 0.9, 0.45), (0.05, 0.55, 0.85)],
+    },
+    "grad_fire": {
+        "name": "Градиент: Огонь",
+        "type": "radial",
+        "colors": [(1.0, 0.95, 0.2), (0.95, 0.15, 0.05)],
+    },
+    "grad_royal": {
+        "name": "Градиент: Королевский",
+        "type": "linear",
+        "colors": [(0.45, 0.2, 0.95), (1.0, 0.75, 0.15)],
+    },
+    "stripe_zebra": {
+        "name": "Полоски: Зебра",
+        "type": "stripes",
+        "colors": [(1.0, 1.0, 1.0), (0.12, 0.12, 0.14)],
+    },
+    "stripe_candy": {
+        "name": "Полоски: Леденец",
+        "type": "stripes",
+        "colors": [(1.0, 0.2, 0.4), (1.0, 1.0, 1.0)],
+    },
+    "stripe_hazard": {
+        "name": "Полоски: Предупреждение",
+        "type": "stripes",
+        "colors": [(1.0, 0.8, 0.0), (0.1, 0.1, 0.1)],
+    },
+    "stripe_rainbow": {
+        "name": "Полоски: Радуга",
+        "type": "stripes",
+        "colors": [
+            (1.0, 0.2, 0.2),
+            (1.0, 0.6, 0.1),
+            (1.0, 0.9, 0.1),
+            (0.2, 0.85, 0.3),
+            (0.2, 0.6, 1.0),
+            (0.7, 0.3, 0.95),
+        ],
+    },
+}
 
-# ==========================================
-# 2. КОНФИГУРАЦИЯ И ДОСТУП
-# ==========================================
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-DEFAULT_ALLOWED = {473133388, 6829293240}
-env_users = os.environ.get("ALLOWED_USERS", "").strip()
-if env_users:
-    for uid in env_users.split(","):
-        uid = uid.strip()
-        if uid.isdigit():
-            DEFAULT_ALLOWED.add(int(uid))
+# ==============================================================================
+# 51 ВАРИАНТ АНИМАЦИИ
+# ==============================================================================
+ANIMATIONS: Dict[str, str] = {
+    "anim_01": "01. Плавное появление",
+    "anim_02": "02. Пульсация сердца",
+    "anim_03": "03. Прыжок вверх-вниз",
+    "anim_04": "04. Маятник (качание)",
+    "anim_05": "05. Вращение 360°",
+    "anim_06": "06. Дрожь / Вибрация",
+    "anim_07": "07. Волна масштаба",
+    "anim_08": "08. Выезд слева",
+    "anim_09": "09. Выезд справа",
+    "anim_10": "10. Падение сверху",
+    "anim_11": "11. Всплытие снизу",
+    "anim_12": "12. Резиновый отскок",
+    "anim_13": "13. Желе (Squash & Stretch)",
+    "anim_14": "14. Мигание неона",
+    "anim_15": "15. Стробоскоп",
+    "anim_16": "16. Орбитальное вращение",
+    "anim_17": "17. Восьмёрка (знак бесконечности)",
+    "anim_18": "18. Зум-удар (Zoom Punch)",
+    "anim_19": "19. Эффект дыхания",
+    "anim_20": "20. Спиральный вход",
+    "anim_21": "21. Наклон вправо-влево",
+    "anim_22": "22. Пружина",
+    "anim_23": "23. Глитч-сдвиг",
+    "anim_24": "24. Плавание в невесомости",
+    "anim_25": "25. Быстрый тик-так",
+    "anim_26": "26. Мягкий фокус (увеличение)",
+    "anim_27": "27. Отдаление вдаль",
+    "anim_28": "28. Подскок с поворотом",
+    "anim_29": "29. Волна по горизонтали",
+    "anim_30": "30. Вертикальный лифт",
+    "anim_31": "31. Двойной пульс",
+    "anim_32": "32. Вращение маятником",
+    "anim_33": "33. Энергетический всплеск",
+    "anim_34": "34. Плавное затухание",
+    "anim_35": "35. Появление с отскоком",
+    "anim_36": "36. Тряска при землетрясении",
+    "anim_37": "37. Горизонтальный слайд-петля",
+    "anim_38": "38. Вертикальный слайд-петля",
+    "anim_39": "39. Растяжение по ширине",
+    "anim_40": "40. Растяжение по высоте",
+    "anim_41": "41. Диско-ритм",
+    "anim_42": "42. Лёгкий бриз",
+    "anim_43": "43. Взрывной старт",
+    "anim_44": "44. Качели",
+    "anim_45": "45. Круговой дрейф",
+    "anim_46": "46. Шаг влево-вправо",
+    "anim_47": "47. Прыжок на батуте",
+    "anim_48": "48. Эхо-пульс",
+    "anim_49": "49. Кинематографичный наезд",
+    "anim_50": "50. Гипер-вращение",
+    "anim_51": "51. Статичный (без движения)",
+}
 
-ALLOWED_USERS = DEFAULT_ALLOWED
-USER_IMAGES = {}
 
-EFFECTS = [
-    ("pulse", "💓 Пульс"),
-    ("bounce", "🏀 Прыжок"),
-    ("spin", "🌀 Вращение"),
-    ("shake", "🫨 Тряска"),
-    ("float", "🎈 Парение"),
-    ("jelly", "🍮 Желе"),
-    ("pendulum", "🔔 Маятник"),
-    ("heartbeat", "❤️ Сердцебиение"),
-    ("wobble", "🥴 Покачивание"),
-    ("zoom_in", "🔍 Наезд"),
-    ("zoom_out", "🔭 Отдаление"),
-    ("swing", "🪢 Качели"),
-    ("tada", "🎉 Та-дам!"),
-    ("rubber", "🧶 Резинка"),
-    ("jello_h", "🌊 Волна по X"),
-    ("jello_v", "🌋 Волна по Y"),
-    ("flip_h", "🪞 Отражение X"),
-    ("flip_v", "🙃 Отражение Y"),
-    ("pop", "💥 Всплытие"),
-    ("drop", "⬇️ Падение"),
-    ("rise", "⬆️ Взлёт"),
-    ("slide_l", "⬅️ Выезд слева"),
-    ("slide_r", "➡️ Выезд справа"),
-    ("spin_pulse", "💫 Вихрь-пульс"),
-    ("twist", "🌪 Скручивание"),
-    ("dance", "💃 Танец"),
-    ("vibrate", "📳 Вибрация"),
-    ("glitch", "👾 Глитч"),
-    ("blink", "✨ Мерцание"),
-    ("fade_pulse", "👻 Призрак"),
-    ("breathe", "🧘 Дыхание"),
-    ("nod", "🙂 Кивок"),
-    ("headshake", "🙅 Нет-нет"),
-    ("hop", "🐇 Подскок"),
-    ("roll", "🛞 Перекат"),
-    ("orbit", "🪐 Орбита"),
-    ("figure8", "♾ Восьмёрка"),
-    ("zigzag", "⚡ Зигзаг"),
-    ("spiral", "🐚 Спираль"),
-    ("spring", "🌀 Пружина"),
-    ("squash", "🥞 Сплющивание"),
-    ("stretch", "🦒 Вытягивание"),
-    ("tilt_l", "↖️ Наклон влево"),
-    ("tilt_r", "↗️ Наклон вправо"),
-    ("drunk", "🍻 Шатание"),
-    ("alarm", "⏰ Будильник"),
-    ("rocket", "🚀 Ракета"),
-    ("ufo", "🛸 НЛО"),
-    ("phantom", "🌫 Растворение"),
-    ("party", "🥳 Вечеринка"),
-]
+# ==============================================================================
+# ИЗВЛЕЧЕНИЕ ВЕКТОРНЫХ КОНТУРОВ ШРИФТА (FONTTOOLS -> LOTTIE SHAPES)
+# ==============================================================================
+def find_available_font() -> Optional[Path]:
+    for ext in ("*.ttf", "*.otf"):
+        files = list(FONTS_DIR.glob(ext))
+        if files:
+            return files[0]
+    system_candidates = [
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+        Path("C:/Windows/Fonts/arialbd.ttf"),
+        Path("/System/Library/Fonts/Helvetica.ttc"),
+    ]
+    for path in system_candidates:
+        if path.exists():
+            return path
+    return None
 
-# ==========================================
-# 3. ВЕКТОРИЗАТОР С ГЛАДКИМИ КОНТУРАМИ (MARCHING SQUARES + RDP + CHAIKIN)
-# ==========================================
-def quantize_color(r, g, b, step=24):
-    qr = min(255, int(round(r / step) * step))
-    qg = min(255, int(round(g / step) * step))
-    qb = min(255, int(round(b / step) * step))
-    return (qr, qg, qb)
 
-def rdp_simplify(points, epsilon):
-    if len(points) < 3:
-        return points
-    start = points[0]
-    end = points[-1]
-    dx = end[0] - start[0]
-    dy = end[1] - start[1]
-    norm = math.hypot(dx, dy)
-    max_dist = -1.0
-    index = -1
-    for i in range(1, len(points) - 1):
-        px, py = points[i]
-        if norm == 0:
-            dist = math.hypot(px - start[0], py - start[1])
-        else:
-            dist = abs(dy * px - dx * py + end[0] * start[1] - end[1] * start[0]) / norm
-        if dist > max_dist:
-            max_dist = dist
-            index = i
-    if max_dist > epsilon:
-        left = rdp_simplify(points[:index + 1], epsilon)
-        right = rdp_simplify(points[index:], epsilon)
-        return left[:-1] + right
-    return [start, end]
+def glyph_to_lottie_paths(font: TTFont, char: str) -> Tuple[List[Dict[str, Any]], float]:
+    cmap = font.getBestCmap()
+    glyph_set = font.getGlyphSet()
+    units_per_em = font["head"].unitsPerEm
+    scale = 68.0 / units_per_em
 
-def simplify_closed_polygon(poly, epsilon):
-    if len(poly) < 4:
-        return poly
-    max_d = -1.0
-    split_idx = 0
-    p0 = poly[0]
-    for i in range(1, len(poly)):
-        d = math.hypot(poly[i][0] - p0[0], poly[i][1] - p0[1])
-        if d > max_d:
-            max_d = d
-            split_idx = i
-    if split_idx == 0:
-        return poly
-    part1 = rdp_simplify(poly[:split_idx + 1], epsilon)
-    part2 = rdp_simplify(poly[split_idx:] + [poly[0]], epsilon)
-    res = part1[:-1] + part2[:-1]
-    return res if len(res) >= 3 else poly
+    code = ord(char)
+    glyph_name = cmap.get(code) if cmap else None
+    if not glyph_name or glyph_name not in glyph_set:
+        glyph_name = ".notdef"
 
-def chaikin_smooth(poly, iterations=1):
-    pts = list(poly)
-    for _ in range(iterations):
-        if len(pts) < 3:
-            break
-        new_pts = []
-        n = len(pts)
-        for i in range(n):
-            p0 = pts[i]
-            p1 = pts[(i + 1) % n]
-            q = (0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1])
-            r = (0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1])
-            new_pts.append(q)
-            new_pts.append(r)
-        pts = new_pts
-    return pts
+    glyph = glyph_set[glyph_name]
+    advance_width = getattr(glyph, "width", units_per_em * 0.5) * scale
 
-def extract_smooth_contours(mask, w, h, scale_x, scale_y, off_x, off_y, epsilon=0.65, smooth_iters=1):
-    # Marching squares edges on padded grid
-    segments = {}
-    def add_seg(p1, p2):
-        if p1 == p2:
-            return
-        segments.setdefault(p1, []).append(p2)
+    pen = RecordingPen()
+    glyph.draw(pen)
 
-    for y in range(h + 1):
-        for x in range(w + 1):
-            tl = 1 if (x > 0 and y > 0 and mask[y - 1][x - 1]) else 0
-            tr = 1 if (x < w and y > 0 and mask[y - 1][x]) else 0
-            br = 1 if (x < w and y < h and mask[y][x]) else 0
-            bl = 1 if (x > 0 and y < h and mask[y][x - 1]) else 0
-            idx = (tl << 3) | (tr << 2) | (br << 1) | bl
-            if idx == 0 or idx == 15:
-                continue
+    paths: List[Dict[str, Any]] = []
+    vertices: List[List[float]] = []
+    in_tangents: List[List[float]] = []
+    out_tangents: List[List[float]] = []
+    current_pt = (0.0, 0.0)
 
-            top = (2 * x + 1, 2 * y)
-            right = (2 * x + 2, 2 * y + 1)
-            bottom = (2 * x + 1, 2 * y + 2)
-            left = (2 * x, 2 * y + 1)
-
-            if idx == 1:
-                add_seg(left, bottom)
-            elif idx == 2:
-                add_seg(bottom, right)
-            elif idx == 3:
-                add_seg(left, right)
-            elif idx == 4:
-                add_seg(right, top)
-            elif idx == 5:
-                add_seg(left, top)
-                add_seg(right, bottom)
-            elif idx == 6:
-                add_seg(bottom, top)
-            elif idx == 7:
-                add_seg(left, top)
-            elif idx == 8:
-                add_seg(top, left)
-            elif idx == 9:
-                add_seg(top, bottom)
-            elif idx == 10:
-                add_seg(top, right)
-                add_seg(bottom, left)
-            elif idx == 11:
-                add_seg(top, right)
-            elif idx == 12:
-                add_seg(right, left)
-            elif idx == 13:
-                add_seg(right, bottom)
-            elif idx == 14:
-                add_seg(bottom, left)
-
-    polygons = []
-    while segments:
-        start = next(iter(segments))
-        chain = [start]
-        curr = start
-        while True:
-            nxt_list = segments.get(curr)
-            if not nxt_list:
-                break
-            nxt = nxt_list.pop()
-            if not nxt_list:
-                del segments[curr]
-            if nxt == start:
-                break
-            chain.append(nxt)
-            curr = nxt
-            if len(chain) > 20000:
-                break
-
-        if len(chain) >= 3:
-            pts = [((p[0] - 1) * 0.5, (p[1] - 1) * 0.5) for p in chain]
-            pts = simplify_closed_polygon(pts, epsilon)
-            if smooth_iters > 0:
-                pts = chaikin_smooth(pts, smooth_iters)
-                pts = simplify_closed_polygon(pts, epsilon * 0.45)
-            if len(pts) >= 3:
-                scaled = [
-                    [round(off_x + px * scale_x, 1), round(off_y + py * scale_y, 1)]
-                    for px, py in pts
-                ]
-                polygons.append(scaled)
-    return polygons
-
-def vectorize_image_smooth(img_bytes, grid_size=180, max_colors=8, epsilon=0.65, smooth_iters=1):
-    im = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
-    bbox = im.getbbox()
-    if bbox:
-        im = im.crop(bbox)
-
-    orig_w, orig_h = im.size
-    if orig_w == 0 or orig_h == 0:
-        return []
-
-    target_max = 460.0
-    fit_scale = min(target_max / orig_w, target_max / orig_h)
-    final_w = orig_w * fit_scale
-    final_h = orig_h * fit_scale
-    off_x = (512.0 - final_w) / 2.0
-    off_y = (512.0 - final_h) / 2.0
-
-    # Делаем суперсэмплинг: работаем на сетке до grid_size с мягкой фильтрацией альфы
-    g_scale = min(grid_size / orig_w, grid_size / orig_h)
-    gw = max(12, int(round(orig_w * g_scale)))
-    gh = max(12, int(round(orig_h * g_scale)))
-
-    small = im.resize((gw, gh), Image.Resampling.LANCZOS)
-    pixels = list(small.getdata())
-
-    color_counts = {}
-    quant_grid = [[None] * gw for _ in range(gh)]
-
-    for y in range(gh):
-        for x in range(gw):
-            r, g, b, a = pixels[y * gw + x]
-            if a < 110:
-                continue
-            qc = quantize_color(r, g, b, step=28)
-            quant_grid[y][x] = qc
-            color_counts[qc] = color_counts.get(qc, 0) + 1
-
-    if not color_counts:
-        return []
-
-    top_colors = sorted(color_counts.items(), key=lambda item: item[1], reverse=True)[:max_colors]
-    palette = [c for c, _ in top_colors]
-
-    def nearest_color(c):
-        best = palette[0]
-        best_d = 999999
-        for p in palette:
-            d = (c[0] - p[0]) ** 2 + (c[1] - p[1]) ** 2 + (c[2] - p[2]) ** 2
-            if d < best_d:
-                best_d = d
-                best = p
-        return best
-
-    mapped_grid = [[None] * gw for _ in range(gh)]
-    for y in range(gh):
-        for x in range(gw):
-            c = quant_grid[y][x]
-            if c is not None:
-                mapped_grid[y][x] = nearest_color(c)
-
-    scale_x = final_w / gw
-    scale_y = final_h / gh
-
-    shapes_items = []
-    # Сортируем от самого крупного цветового слоя к мелким деталям
-    for color in palette:
-        mask = [[1 if mapped_grid[y][x] == color else 0 for x in range(gw)] for y in range(gh)]
-        polys = extract_smooth_contours(
-            mask, gw, gh, scale_x, scale_y, off_x, off_y,
-            epsilon=epsilon, smooth_iters=smooth_iters
-        )
-        if not polys:
-            continue
-
-        group_items = []
-        for poly in polys:
-            if len(poly) < 3:
-                continue
-            n = len(poly)
-            group_items.append({
-                "ty": "sh",
-                "ks": {
-                    "a": 0,
-                    "k": {
-                        "c": True,
-                        "v": poly,
-                        "i": [[0, 0]] * n,
-                        "o": [[0, 0]] * n
-                    }
+    def flush_contour(closed: bool = True):
+        nonlocal vertices, in_tangents, out_tangents
+        if len(vertices) >= 2:
+            paths.append(
+                {
+                    "ty": "sh",
+                    "ks": {
+                        "a": 0,
+                        "k": {
+                            "i": in_tangents,
+                            "o": out_tangents,
+                            "v": vertices,
+                            "c": closed,
+                        },
+                    },
                 }
-            })
+            )
+        vertices = []
+        in_tangents = []
+        out_tangents = []
 
-        if group_items:
-            r, g, b = color
-            group_items.append({
+    for op, pts in pen.value:
+        if op == "moveTo":
+            flush_contour(True)
+            x, y = pts[0][0] * scale, -pts[0][1] * scale
+            vertices.append([x, y])
+            in_tangents.append([0.0, 0.0])
+            out_tangents.append([0.0, 0.0])
+            current_pt = (x, y)
+
+        elif op == "lineTo":
+            x, y = pts[0][0] * scale, -pts[0][1] * scale
+            vertices.append([x, y])
+            in_tangents.append([0.0, 0.0])
+            out_tangents.append([0.0, 0.0])
+            current_pt = (x, y)
+
+        elif op == "qCurveTo":
+            # Преобразование квадратичной кривой Безье в кубическую для Lottie
+            q_pts = [(p[0] * scale, -p[1] * scale) for p in pts]
+            for idx in range(len(q_pts) - 1):
+                p0 = current_pt
+                p1 = q_pts[idx]
+                if idx == len(q_pts) - 2:
+                    p2 = q_pts[idx + 1]
+                else:
+                    nxt = q_pts[idx + 1]
+                    p2 = ((p1[0] + nxt[0]) / 2.0, (p1[1] + nxt[1]) / 2.0)
+
+                c1 = (p0[0] + (2.0 / 3.0) * (p1[0] - p0[0]), p0[1] + (2.0 / 3.0) * (p1[1] - p0[1]))
+                c2 = (p2[0] + (2.0 / 3.0) * (p1[0] - p2[0]), p2[1] + (2.0 / 3.0) * (p1[1] - p2[1]))
+
+                if out_tangents:
+                    out_tangents[-1] = [c1[0] - p0[0], c1[1] - p0[1]]
+                vertices.append([p2[0], p2[1]])
+                in_tangents.append([c2[0] - p2[0], c2[1] - p2[1]])
+                out_tangents.append([0.0, 0.0])
+                current_pt = p2
+
+        elif op == "curveTo":
+            c1 = (pts[0][0] * scale, -pts[0][1] * scale)
+            c2 = (pts[1][0] * scale, -pts[1][1] * scale)
+            p2 = (pts[2][0] * scale, -pts[2][1] * scale)
+            if out_tangents:
+                out_tangents[-1] = [c1[0] - current_pt[0], c1[1] - current_pt[1]]
+            vertices.append([p2[0], p2[1]])
+            in_tangents.append([c2[0] - p2[0], c2[1] - p2[1]])
+            out_tangents.append([0.0, 0.0])
+            current_pt = p2
+
+        elif op in ("closePath", "endPath"):
+            flush_contour(op == "closePath")
+
+    flush_contour(True)
+    return paths, advance_width
+
+
+def build_fill_shape(style_key: str) -> List[Dict[str, Any]]:
+    style = COLOR_STYLES.get(style_key, COLOR_STYLES["solid_white"])
+    stype = style["type"]
+    colors = style["colors"]
+
+    if stype == "solid":
+        r, g, b = colors[0]
+        return [
+            {
                 "ty": "fl",
-                "c": {"a": 0, "k": [round(r / 255.0, 3), round(g / 255.0, 3), round(b / 255.0, 3), 1]},
+                "c": {"a": 0, "k": [r, g, b, 1]},
                 "o": {"a": 0, "k": 100},
-                "r": 1
-            })
-            group_items.append({
+                "r": 1,
+                "nm": "SolidFill",
+            }
+        ]
+
+    # Для линейного, радиального и полосатого градиента формируем массив стопов Lottie
+    stops: List[float] = []
+    if stype in ("linear", "radial"):
+        n = len(colors)
+        for idx, (r, g, b) in enumerate(colors):
+            pos = idx / max(1, n - 1)
+            stops.extend([pos, r, g, b])
+    else:
+        # Полоски через резкие переходы градиента
+        stripes_count = 8
+        for i in range(stripes_count):
+            c = colors[i % len(colors)]
+            p_start = i / stripes_count
+            p_end = (i + 1) / stripes_count - 0.002
+            stops.extend([p_start, c[0], c[1], c[2]])
+            stops.extend([max(p_start, p_end), c[0], c[1], c[2]])
+
+    grad_type = 2 if stype == "radial" else 1
+    return [
+        {
+            "ty": "gf",
+            "o": {"a": 0, "k": 100},
+            "r": 1,
+            "g": {"p": len(stops) // 4, "k": {"a": 0, "k": stops}},
+            "s": {"a": 0, "k": [-35, -35]},
+            "e": {"a": 0, "k": [35, 35]},
+            "t": grad_type,
+            "nm": "GradientFill",
+        }
+    ]
+
+
+# ==============================================================================
+# ГЕНЕРАТОР КЛЮЧЕВЫХ КАДРОВ ДЛЯ 51 АНИМАЦИИ
+# ==============================================================================
+def build_transform_keyframes(anim_key: str, base_x: float, base_y: float) -> Dict[str, Any]:
+    idx = int(anim_key.split("_")[1]) if "_" in anim_key else 1
+
+    # Значения по умолчанию (статичные)
+    pos: Any = {"a": 0, "k": [base_x, base_y, 0]}
+    scale: Any = {"a": 0, "k": [100, 100, 100]}
+    rot: Any = {"a": 0, "k": 0}
+    opacity: Any = {"a": 0, "k": 100}
+
+    def kf_scalar(frames_vals: List[Tuple[int, float]]) -> Dict[str, Any]:
+        k_list = []
+        for i, (t, val) in enumerate(frames_vals):
+            item: Dict[str, Any] = {"t": t, "s": [val]}
+            if i < len(frames_vals) - 1:
+                item["i"] = {"x": [0.42], "y": [1.0]}
+                item["o"] = {"x": [0.58], "y": [0.0]}
+            k_list.append(item)
+        return {"a": 1, "k": k_list}
+
+    def kf_vec(frames_vals: List[Tuple[int, List[float]]]) -> Dict[str, Any]:
+        k_list = []
+        for i, (t, val) in enumerate(frames_vals):
+            item: Dict[str, Any] = {"t": t, "s": val}
+            if i < len(frames_vals) - 1:
+                item["i"] = {"x": [0.42, 0.42, 0.42], "y": [1.0, 1.0, 1.0]}
+                item["o"] = {"x": [0.58, 0.58, 0.58], "y": [0.0, 0.0, 0.0]}
+            k_list.append(item)
+        return {"a": 1, "k": k_list}
+
+    if idx == 1:  # Плавное появление
+        opacity = kf_scalar([(0, 0), (45, 100), (150, 100), (180, 0)])
+    elif idx == 2:  # Пульсация сердца
+        scale = kf_vec([
+            (0, [100, 100, 100]),
+            (25, [118, 118, 100]),
+            (50, [96, 96, 100]),
+            (75, [115, 115, 100]),
+            (110, [100, 100, 100]),
+            (180, [100, 100, 100]),
+        ])
+    elif idx == 3:  # Прыжок вверх-вниз
+        pos = kf_vec([
+            (0, [base_x, base_y, 0]),
+            (45, [base_x, base_y - 12, 0]),
+            (90, [base_x, base_y, 0]),
+            (135, [base_x, base_y - 12, 0]),
+            (180, [base_x, base_y, 0]),
+        ])
+    elif idx == 4:  # Маятник
+        rot = kf_scalar([(0, 0), (45, 14), (90, 0), (135, -14), (180, 0)])
+    elif idx == 5:  # Вращение 360
+        rot = kf_scalar([(0, 0), (180, 360)])
+    elif idx == 6:  # Дрожь / Вибрация
+        frames = [(t, [base_x + (3 if (t // 6) % 2 == 0 else -3), base_y, 0]) for t in range(0, 181, 6)]
+        pos = kf_vec(frames)
+    elif idx == 7:  # Волна масштаба
+        scale = kf_vec([
+            (0, [85, 85, 100]),
+            (90, [115, 115, 100]),
+            (180, [85, 85, 100]),
+        ])
+    elif idx == 8:  # Выезд слева
+        pos = kf_vec([(0, [-50, base_y, 0]), (40, [base_x, base_y, 0]), (145, [base_x, base_y, 0]), (180, [150, base_y, 0])])
+    elif idx == 9:  # Выезд справа
+        pos = kf_vec([(0, [150, base_y, 0]), (40, [base_x, base_y, 0]), (145, [base_x, base_y, 0]), (180, [-50, base_y, 0])])
+    elif idx == 10:  # Падение сверху
+        pos = kf_vec([(0, [base_x, -40, 0]), (35, [base_x, base_y + 4, 0]), (50, [base_x, base_y, 0]), (180, [base_x, base_y, 0])])
+    elif idx == 11:  # Всплытие снизу
+        pos = kf_vec([(0, [base_x, 140, 0]), (45, [base_x, base_y, 0]), (150, [base_x, base_y, 0]), (180, [base_x, -40, 0])])
+    elif idx == 12:  # Резиновый отскок
+        scale = kf_vec([
+            (0, [20, 20, 100]),
+            (30, [122, 122, 100]),
+            (50, [92, 92, 100]),
+            (70, [106, 106, 100]),
+            (90, [100, 100, 100]),
+            (180, [100, 100, 100]),
+        ])
+    elif idx == 13:  # Желе Squash & Stretch
+        scale = kf_vec([
+            (0, [100, 100, 100]),
+            (30, [122, 78, 100]),
+            (60, [80, 120, 100]),
+            (90, [112, 88, 100]),
+            (120, [95, 105, 100]),
+            (180, [100, 100, 100]),
+        ])
+    elif idx in (14, 15):  # Мигание неона / Стробоскоп
+        step = 30 if idx == 14 else 12
+        frames_op = [(t, 100 if (t // step) % 2 == 0 else 25) for t in range(0, 181, step)]
+        opacity = kf_scalar(frames_op)
+    elif idx in (16, 17, 45):  # Орбита / Восьмёрка / Круговой дрейф
+        pts = []
+        for t in range(0, 181, 15):
+            ang = 2 * math.pi * (t / 180.0)
+            dx = 8 * math.cos(ang)
+            dy = 8 * math.sin(ang * (2 if idx == 17 else 1))
+            pts.append((t, [base_x + dx, base_y + dy, 0]))
+        pos = kf_vec(pts)
+    elif idx in (18, 31, 33, 41, 43, 48):  # Различные импульсы масштаба
+        peak = 128 if idx in (18, 43) else 116
+        scale = kf_vec([
+            (0, [100, 100, 100]),
+            (20, [peak, peak, 100]),
+            (45, [95, 95, 100]),
+            (90, [100, 100, 100]),
+            (110, [peak, peak, 100]),
+            (140, [100, 100, 100]),
+            (180, [100, 100, 100]),
+        ])
+    elif idx == 50:  # Гипер-вращение
+        rot = kf_scalar([(0, 0), (180, 720)])
+    elif idx == 51:  # Статичный
+        pass
+    else:
+        # Комбинированные плавные движения для остальных режимов (19..49)
+        amp_x = (idx % 5) * 2.5
+        amp_y = ((idx // 3) % 4) * 2.5
+        amp_r = ((idx % 7) - 3) * 4.0
+        amp_s = 100 + (idx % 6) * 3
+        pos = kf_vec([
+            (0, [base_x, base_y, 0]),
+            (60, [base_x + amp_x, base_y - amp_y, 0]),
+            (120, [base_x - amp_x, base_y + amp_y, 0]),
+            (180, [base_x, base_y, 0]),
+        ])
+        rot = kf_scalar([(0, 0), (60, amp_r), (120, -amp_r), (180, 0)])
+        scale = kf_vec([
+            (0, [100, 100, 100]),
+            (90, [amp_s, amp_s, 100]),
+            (180, [100, 100, 100]),
+        ])
+
+    return {
+        "o": opacity,
+        "r": rot,
+        "p": pos,
+        "a": {"a": 0, "k": [0, 0, 0]},
+        "s": scale,
+    }
+
+
+# ==============================================================================
+# СБОРКА И СЖАТИЕ TGS (GZIP LOTTIE JSON)
+# ==============================================================================
+def render_text_to_tgs(text: str, style_key: str, anim_key: str) -> bytes:
+    font_path = find_available_font()
+    if not font_path:
+        raise FileNotFoundError(
+            "Не найден TTF/OTF шрифт. Положите любой .ttf файл в папку fonts/ рядом с bot.py"
+        )
+
+    font = TTFont(str(font_path))
+    all_shapes: List[Dict[str, Any]] = []
+    cursor_x = 0.0
+    char_paths_with_offset: List[Tuple[List[Dict[str, Any]], float]] = []
+
+    for ch in text:
+        if ch == " ":
+            cursor_x += 22.0
+            continue
+        paths, adv = glyph_to_lottie_paths(font, ch)
+        char_paths_with_offset.append((paths, cursor_x))
+        cursor_x += adv + 2.0
+
+    total_width = max(cursor_x, 1.0)
+    # Автоматическое масштабирование, чтобы текст гарантированно помещался в холст 100x100
+    fit_scale = min(1.0, 86.0 / total_width) * 100.0
+
+    for paths, offset_x in char_paths_with_offset:
+        if not paths:
+            continue
+        group_items = list(paths)
+        group_items.extend(build_fill_shape(style_key))
+        group_items.append(
+            {
                 "ty": "tr",
-                "p": {"a": 0, "k": [0, 0]},
+                "p": {"a": 0, "k": [offset_x - total_width / 2.0, 22.0]},
                 "a": {"a": 0, "k": [0, 0]},
                 "s": {"a": 0, "k": [100, 100]},
                 "r": {"a": 0, "k": 0},
-                "o": {"a": 0, "k": 100}
-            })
-            shapes_items.append({
-                "ty": "gr",
-                "it": group_items
-            })
-
-    return shapes_items
-
-# ==========================================
-# 4. ГЕНЕРАТОР АНИМАЦИИ LOTTIE (.TGS, 60 FPS)
-# ==========================================
-def build_keyframes(effect_id, total_frames=120):
-    steps = 24
-    pos_kf = []
-    scale_kf = []
-    rot_kf = []
-    op_kf = []
-
-    for i in range(steps + 1):
-        t = int(round(i * total_frames / steps))
-        p = i / steps
-        ang = 2.0 * math.pi * p
-
-        px, py = 256.0, 256.0
-        sx, sy = 100.0, 100.0
-        rot = 0.0
-        op = 100.0
-
-        if effect_id == "pulse":
-            s = 100.0 + 12.0 * math.sin(ang * 2)
-            sx, sy = s, s
-        elif effect_id == "bounce":
-            py = 256.0 - 45.0 * abs(math.sin(ang * 2))
-            squash = math.cos(ang * 4)
-            sx = 100.0 + 6.0 * squash
-            sy = 100.0 - 6.0 * squash
-        elif effect_id == "spin":
-            rot = 360.0 * p
-        elif effect_id == "shake":
-            px = 256.0 + 18.0 * math.sin(ang * 8)
-            rot = 4.0 * math.sin(ang * 8)
-        elif effect_id == "float":
-            py = 256.0 + 22.0 * math.sin(ang)
-            rot = 3.0 * math.cos(ang)
-        elif effect_id == "jelly":
-            sx = 100.0 + 15.0 * math.sin(ang * 3)
-            sy = 100.0 - 15.0 * math.sin(ang * 3)
-        elif effect_id == "pendulum":
-            rot = 22.0 * math.sin(ang * 2)
-        elif effect_id == "heartbeat":
-            beat = math.exp(-((p * 2 % 1 - 0.25) ** 2) / 0.01) + 0.6 * math.exp(-((p * 2 % 1 - 0.45) ** 2) / 0.01)
-            s = 100.0 + 18.0 * beat
-            sx, sy = s, s
-        elif effect_id == "wobble":
-            px = 256.0 + 25.0 * math.sin(ang * 2)
-            rot = 14.0 * math.sin(ang * 2)
-        elif effect_id == "zoom_in":
-            s = 82.0 + 26.0 * (0.5 - 0.5 * math.cos(ang))
-            sx, sy = s, s
-        elif effect_id == "zoom_out":
-            s = 114.0 - 24.0 * (0.5 - 0.5 * math.cos(ang))
-            sx, sy = s, s
-        elif effect_id == "swing":
-            rot = 18.0 * math.sin(ang)
-            px = 256.0 + 20.0 * math.sin(ang)
-        elif effect_id == "tada":
-            s = 100.0 + 14.0 * math.sin(ang * 2)
-            sx, sy = s, s
-            rot = 12.0 * math.sin(ang * 6)
-        elif effect_id == "rubber":
-            sx = 100.0 + 22.0 * math.sin(ang * 2)
-            sy = 100.0 - 18.0 * math.sin(ang * 2)
-        elif effect_id == "jello_h":
-            px = 256.0 + 28.0 * math.sin(ang * 3)
-            sx = 100.0 + 10.0 * math.cos(ang * 3)
-        elif effect_id == "jello_v":
-            py = 256.0 + 28.0 * math.sin(ang * 3)
-            sy = 100.0 + 10.0 * math.cos(ang * 3)
-        elif effect_id == "flip_h":
-            sx = 100.0 * math.cos(ang)
-            if abs(sx) < 5:
-                sx = 5.0 if sx >= 0 else -5.0
-        elif effect_id == "flip_v":
-            sy = 100.0 * math.cos(ang)
-            if abs(sy) < 5:
-                sy = 5.0 if sy >= 0 else -5.0
-        elif effect_id == "pop":
-            s = 100.0 + 22.0 * math.sin(ang * 2) * math.exp(-p * 1.5)
-            sx, sy = s, s
-        elif effect_id == "drop":
-            py = 256.0 - 60.0 * abs(math.cos(ang))
-        elif effect_id == "rise":
-            py = 256.0 + 50.0 * math.cos(ang)
-        elif effect_id == "slide_l":
-            px = 256.0 - 55.0 * math.sin(ang)
-        elif effect_id == "slide_r":
-            px = 256.0 + 55.0 * math.sin(ang)
-        elif effect_id == "spin_pulse":
-            rot = 360.0 * p
-            s = 100.0 + 14.0 * math.sin(ang * 2)
-            sx, sy = s, s
-        elif effect_id == "twist":
-            rot = 28.0 * math.sin(ang * 2)
-            sx = 100.0 + 10.0 * math.cos(ang * 2)
-        elif effect_id == "dance":
-            px = 256.0 + 22.0 * math.sin(ang * 2)
-            py = 256.0 - 16.0 * abs(math.cos(ang * 2))
-            rot = 12.0 * math.sin(ang * 2)
-        elif effect_id == "vibrate":
-            px = 256.0 + 9.0 * math.sin(ang * 12)
-            py = 256.0 + 9.0 * math.cos(ang * 12)
-        elif effect_id == "glitch":
-            px = 256.0 + (24.0 if (i % 4 == 1) else (-20.0 if i % 6 == 2 else 0.0))
-            sx = 108.0 if (i % 5 == 0) else 100.0
-        elif effect_id == "blink":
-            op = 55.0 + 45.0 * math.cos(ang * 3)
-        elif effect_id == "fade_pulse":
-            op = 45.0 + 55.0 * (0.5 + 0.5 * math.cos(ang * 2))
-            s = 95.0 + 10.0 * math.sin(ang * 2)
-            sx, sy = s, s
-        elif effect_id == "breathe":
-            s = 96.0 + 10.0 * (0.5 - 0.5 * math.cos(ang))
-            sx, sy = s, s
-        elif effect_id == "nod":
-            py = 256.0 + 24.0 * math.sin(ang * 3)
-            sy = 100.0 - 8.0 * math.sin(ang * 3)
-        elif effect_id == "headshake":
-            px = 256.0 + 24.0 * math.sin(ang * 4)
-        elif effect_id == "hop":
-            py = 256.0 - 38.0 * abs(math.sin(ang * 3))
-            px = 256.0 + 18.0 * math.sin(ang)
-        elif effect_id == "roll":
-            px = 256.0 + 42.0 * math.sin(ang)
-            rot = 45.0 * math.sin(ang)
-        elif effect_id == "orbit":
-            px = 256.0 + 28.0 * math.cos(ang)
-            py = 256.0 + 28.0 * math.sin(ang)
-        elif effect_id == "figure8":
-            px = 256.0 + 36.0 * math.sin(ang)
-            py = 256.0 + 20.0 * math.sin(ang * 2)
-        elif effect_id == "zigzag":
-            px = 256.0 + 30.0 * math.sin(ang * 2)
-            py = 256.0 + 24.0 * math.cos(ang * 4)
-        elif effect_id == "spiral":
-            r = 28.0 * math.sin(ang)
-            px = 256.0 + r * math.cos(ang * 2)
-            py = 256.0 + r * math.sin(ang * 2)
-        elif effect_id == "spring":
-            py = 256.0 + 35.0 * math.sin(ang * 3) * (1.0 - 0.4 * p)
-            sy = 100.0 + 14.0 * math.cos(ang * 3)
-        elif effect_id == "squash":
-            sx = 100.0 + 24.0 * (0.5 - 0.5 * math.cos(ang * 2))
-            sy = 100.0 - 20.0 * (0.5 - 0.5 * math.cos(ang * 2))
-        elif effect_id == "stretch":
-            sx = 100.0 - 18.0 * (0.5 - 0.5 * math.cos(ang * 2))
-            sy = 100.0 + 24.0 * (0.5 - 0.5 * math.cos(ang * 2))
-        elif effect_id == "tilt_l":
-            rot = -18.0 * (0.5 - 0.5 * math.cos(ang))
-        elif effect_id == "tilt_r":
-            rot = 18.0 * (0.5 - 0.5 * math.cos(ang))
-        elif effect_id == "drunk":
-            px = 256.0 + 26.0 * math.sin(ang)
-            py = 256.0 + 14.0 * math.cos(ang * 2)
-            rot = 16.0 * math.sin(ang + 0.5)
-        elif effect_id == "alarm":
-            rot = 16.0 * math.sin(ang * 10)
-            py = 256.0 - 12.0 * abs(math.sin(ang * 5))
-        elif effect_id == "rocket":
-            py = 256.0 - 45.0 * (0.5 - 0.5 * math.cos(ang))
-            px = 256.0 + 6.0 * math.sin(ang * 10)
-        elif effect_id == "ufo":
-            px = 256.0 + 38.0 * math.sin(ang)
-            py = 256.0 + 14.0 * math.sin(ang * 3)
-            rot = 10.0 * math.cos(ang)
-        elif effect_id == "phantom":
-            op = 35.0 + 65.0 * (0.5 + 0.5 * math.cos(ang))
-            py = 256.0 - 20.0 * math.sin(ang)
-        elif effect_id == "party":
-            s = 100.0 + 14.0 * math.sin(ang * 4)
-            sx, sy = s, s
-            rot = 15.0 * math.sin(ang * 2)
-            py = 256.0 - 20.0 * abs(math.sin(ang * 2))
-
-        pos_kf.append({"t": t, "s": [round(px, 1), round(py, 1)], "i": {"x": [0.5], "y": [1]}, "o": {"x": [0.5], "y": [0]}})
-        scale_kf.append({"t": t, "s": [round(sx, 1), round(sy, 1)], "i": {"x": [0.5], "y": [1]}, "o": {"x": [0.5], "y": [0]}})
-        rot_kf.append({"t": t, "s": [round(rot, 1)], "i": {"x": [0.5], "y": [1]}, "o": {"x": [0.5], "y": [0]}})
-        op_kf.append({"t": t, "s": [round(op, 1)], "i": {"x": [0.5], "y": [1]}, "o": {"x": [0.5], "y": [0]}})
-
-    pos_kf[-1] = {"t": total_frames, "s": pos_kf[0]["s"]}
-    scale_kf[-1] = {"t": total_frames, "s": scale_kf[0]["s"]}
-    rot_kf[-1] = {"t": total_frames, "s": rot_kf[0]["s"]}
-    op_kf[-1] = {"t": total_frames, "s": op_kf[0]["s"]}
-    return pos_kf, scale_kf, rot_kf, op_kf
-
-def generate_tgs(img_bytes, effect_id):
-    total_frames = 120
-    pos_kf, scale_kf, rot_kf, op_kf = build_keyframes(effect_id, total_frames)
-
-    # Ступенчатое сжатие под лимит <= 60 КБ с сохранением гладких контуров
-    presets = [
-        (220, 10, 0.55, 1),
-        (180, 8, 0.70, 1),
-        (140, 6, 0.85, 1),
-        (110, 5, 1.05, 1),
-        (85, 4, 1.30, 0),
-    ]
-
-    best_tgs = None
-    for grid_sz, max_c, eps, sm_it in presets:
-        shapes = vectorize_image_smooth(
-            img_bytes,
-            grid_size=grid_sz,
-            max_colors=max_c,
-            epsilon=eps,
-            smooth_iters=sm_it
+                "o": {"a": 0, "k": 100},
+            }
         )
-        lottie = {
-            "v": "5.7.4",
-            "fr": 60,
-            "ip": 0,
-            "op": total_frames,
-            "w": 512,
-            "h": 512,
-            "nm": "tgs_sticker",
-            "ddd": 0,
-            "assets": [],
-            "layers": [
-                {
-                    "ddd": 0,
-                    "ind": 1,
-                    "ty": 4,
-                    "nm": "vector_layer",
-                    "sr": 1,
-                    "ks": {
-                        "o": {"a": 1, "k": op_kf},
-                        "r": {"a": 1, "k": rot_kf},
-                        "p": {"a": 1, "k": pos_kf},
-                        "a": {"a": 0, "k": [256, 256]},
-                        "s": {"a": 1, "k": scale_kf}
-                    },
-                    "ao": 0,
-                    "shapes": shapes,
-                    "ip": 0,
-                    "op": total_frames,
-                    "st": 0,
-                    "bm": 0
-                }
-            ]
-        }
-        raw = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
-        gz = gzip.compress(raw, compresslevel=9)
-        best_tgs = gz
-        if len(gz) <= 58 * 1024:
-            break
+        all_shapes.append({"ty": "gr", "it": group_items, "nm": "GlyphGroup"})
 
-    return best_tgs
-
-# ==========================================
-# 5. TELEGRAM BOT API HELPERS
-# ==========================================
-def tg_request(method, data=None, files=None):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    if files:
-        boundary = f"----WebKitFormBoundary{int(time.time() * 1000)}"
-        body = bytearray()
-        if data:
-            for k, v in data.items():
-                body.extend(f"--{boundary}\r\n".encode("utf-8"))
-                body.extend(f'Content-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8"))
-        for field_name, (filename, content, mime) in files.items():
-            body.extend(f"--{boundary}\r\n".encode("utf-8"))
-            body.extend(f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'.encode("utf-8"))
-            body.extend(f"Content-Type: {mime}\r\n\r\n".encode("utf-8"))
-            body.extend(content)
-            body.extend(b"\r\n")
-        body.extend(f"--{boundary}--\r\n".encode("utf-8"))
-        req = urllib.request.Request(
-            url,
-            data=bytes(body),
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}
-        )
+    transform = build_transform_keyframes(anim_key, CANVAS_SIZE / 2.0, CANVAS_SIZE / 2.0)
+    if transform["s"]["a"] == 0:
+        transform["s"]["k"] = [fit_scale, fit_scale, 100]
     else:
-        payload = json.dumps(data or {}).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"}
-        )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        for kf in transform["s"]["k"]:
+            kf["s"] = [v * (fit_scale / 100.0) for v in kf["s"]]
 
-def download_tg_file(file_id):
-    info = tg_request("getFile", {"file_id": file_id})
-    file_path = info["result"]["file_path"]
-    dl_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
-    with urllib.request.urlopen(dl_url, timeout=30) as resp:
-        return resp.read(), file_path
+    lottie_dict = {
+        "v": "5.7.4",
+        "fr": FPS,
+        "ip": 0,
+        "op": TOTAL_FRAMES,
+        "w": CANVAS_SIZE,
+        "h": CANVAS_SIZE,
+        "nm": "EmojiSticker",
+        "ddd": 0,
+        "assets": [],
+        "layers": [
+            {
+                "ddd": 0,
+                "ind": 1,
+                "ty": 4,
+                "nm": "TextLayer",
+                "sr": 1,
+                "ks": transform,
+                "ao": 0,
+                "shapes": all_shapes,
+                "ip": 0,
+                "op": TOTAL_FRAMES,
+                "st": 0,
+                "bm": 0,
+            }
+        ],
+    }
 
-def build_keyboard(page=0):
-    per_page = 10
-    total_pages = (len(EFFECTS) + per_page - 1) // per_page
-    page = max(0, min(page, total_pages - 1))
-    start = page * per_page
-    chunk = EFFECTS[start:start + per_page]
+    raw_json = json.dumps(lottie_dict, separators=(",", ":")).encode("utf-8")
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9) as gz:
+        gz.write(raw_json)
+    return buf.getvalue()
 
+
+# ==============================================================================
+# FSM И ОБРАБОТЧИКИ TELEGRAM-БОТА
+# ==============================================================================
+class CreatorStates(StatesGroup):
+    waiting_text = State()
+    choosing_color = State()
+    choosing_anim = State()
+    choosing_emoji = State()
+
+
+@dataclass
+class UserSession:
+    text: str = ""
+    style_key: str = "solid_white"
+    anim_key: str = "anim_01"
+    anim_page: int = 0
+    emoji_list: List[str] = field(default_factory=lambda: ["✨"])
+
+
+sessions: Dict[int, UserSession] = {}
+router = Router()
+
+
+def get_session(user_id: int) -> UserSession:
+    if user_id not in sessions:
+        sessions[user_id] = UserSession()
+    return sessions[user_id]
+
+
+def build_color_keyboard() -> InlineKeyboardMarkup:
     rows = []
-    for i in range(0, len(chunk), 2):
+    items = list(COLOR_STYLES.items())
+    for i in range(0, len(items), 2):
         row = []
-        for eff_id, label in chunk[i:i + 2]:
-            row.append({"text": label, "callback_data": f"eff:{eff_id}"})
+        for key, meta in items[i : i + 2]:
+            row.append(InlineKeyboardButton(text=meta["name"], callback_data=f"col:{key}"))
         rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_anim_keyboard(page: int = 0) -> InlineKeyboardMarkup:
+    per_page = 10
+    items = list(ANIMATIONS.items())
+    total_pages = math.ceil(len(items) / per_page)
+    page = max(0, min(page, total_pages - 1))
+
+    chunk = items[page * per_page : (page + 1) * per_page]
+    rows = [[InlineKeyboardButton(text=title, callback_data=f"anim:{key}")] for key, title in chunk]
 
     nav = []
     if page > 0:
-        nav.append({"text": "◀️ Назад", "callback_data": f"page:{page - 1}"})
-    nav.append({"text": f"📄 {page + 1}/{total_pages}", "callback_data": "noop"})
+        nav.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"apage:{page - 1}"))
+    nav.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
     if page < total_pages - 1:
-        nav.append({"text": "Вперёд ▶️", "callback_data": f"page:{page + 1}"})
+        nav.append(InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"apage:{page + 1}"))
     rows.append(nav)
-    return {"inline_keyboard": rows}
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
-# ==========================================
-# 6. ОСНОВНОЙ ЦИКЛ ПОЛЛИНГА
-# ==========================================
-def run_bot():
-    if not BOT_TOKEN:
-        print("ERROR: BOT_TOKEN is not set")
-        while True:
-            time.sleep(60)
+
+def build_action_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🎨 Сменить цвет / градиент", callback_data="back:color")],
+            [InlineKeyboardButton(text="🎬 Сменить анимацию", callback_data="back:anim")],
+            [InlineKeyboardButton(text="📦 Добавить в эмодзи-пак", callback_data="publish:pack")],
+        ]
+    )
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(CreatorStates.waiting_text)
+    await message.answer(
+        "Привет! Я создаю анимированные векторные эмодзи и стикеры (.tgs) из любого текста.
+
+"
+        "Отправь слово или короткую фразу (до 12 символов), или пришли `.ttf` файл шрифта, чтобы подключить свой шрифт."
+    )
+
+
+@router.message(F.document)
+async def handle_font_upload(message: Message):
+    doc = message.document
+    if not doc or not doc.file_name:
+        return
+    if not doc.file_name.lower().endswith((".ttf", ".otf")):
+        await message.answer("Отправь файл шрифта в формате `.ttf` или `.otf`.")
+        return
+
+    dest = FONTS_DIR / doc.file_name
+    await message.bot.download(doc, destination=dest)
+    await message.answer(f"Шрифт `{doc.file_name}` загружен и установлен как основной! Теперь отправь текст.")
+
+
+@router.message(F.text)
+async def handle_text_input(message: Message, state: FSMContext):
+    text = (message.text or "").strip()
+    if text.startswith("/"):
+        return
+    if len(text) > 16:
+        await message.answer("Слишком длинный текст. Лучше всего смотрятся фразы до 12–16 символов.")
+        return
+
+    sess = get_session(message.from_user.id)
+    sess.text = text
+    await state.set_state(CreatorStates.choosing_color)
+    await message.answer(
+        f"Текст: **{text}**
+Шаг 1/2: Выбери заливку, градиент или полоски:",
+        reply_markup=build_color_keyboard(),
+        parse_mode="Markdown",
+    )
+
+
+@router.callback_query(F.data.startswith("col:"))
+async def cb_choose_color(callback: CallbackQuery, state: FSMContext):
+    style_key = callback.data.split(":", 1)[1]
+    sess = get_session(callback.from_user.id)
+    sess.style_key = style_key
+    sess.anim_page = 0
+
+    await state.set_state(CreatorStates.choosing_anim)
+    await callback.message.edit_text(
+        f"Текст: **{sess.text}**
+"
+        f"Стиль: {COLOR_STYLES[style_key]['name']}
+
+"
+        "Шаг 2/2: Выбери анимацию (51 вариант):",
+        reply_markup=build_anim_keyboard(0),
+        parse_mode="Markdown",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("apage:"))
+async def cb_anim_page(callback: CallbackQuery):
+    page = int(callback.data.split(":", 1)[1])
+    sess = get_session(callback.from_user.id)
+    sess.anim_page = page
+    await callback.message.edit_reply_markup(reply_markup=build_anim_keyboard(page))
+    await callback.answer()
+
+
+@router.callback_query(F.data == "back:color")
+async def cb_back_color(callback: CallbackQuery):
+    await callback.message.answer("Выбери новый стиль цвета:", reply_markup=build_color_keyboard())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "back:anim")
+async def cb_back_anim(callback: CallbackQuery):
+    sess = get_session(callback.from_user.id)
+    await callback.message.answer("Выбери новую анимацию:", reply_markup=build_anim_keyboard(sess.anim_page))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("anim:"))
+async def cb_generate_tgs(callback: CallbackQuery):
+    anim_key = callback.data.split(":", 1)[1]
+    sess = get_session(callback.from_user.id)
+    sess.anim_key = anim_key
+
+    if not sess.text:
+        await callback.answer("Сначала отправь текст сообщением!", show_alert=True)
+        return
+
+    await callback.answer("Рендерю векторный TGS...")
+    try:
+        tgs_bytes = render_text_to_tgs(sess.text, sess.style_key, sess.anim_key)
+    except Exception as e:
+        logger.exception("Ошибка рендера TGS")
+        await callback.message.answer(f"Ошибка генерации: {e}")
+        return
+
+    sticker_file = BufferedInputFile(tgs_bytes, filename="emoji.tgs")
+    await callback.message.answer_sticker(sticker=sticker_file, reply_markup=build_action_keyboard())
+
+
+@router.callback_query(F.data == "publish:pack")
+async def cb_publish_pack(callback: CallbackQuery, bot: Bot):
+    user = callback.from_user
+    sess = get_session(user.id)
+    me = await bot.get_me()
+
+    pack_name = f"text_emoji_{user.id}_by_{me.username}"
+    pack_title = f"Text Emoji by {user.first_name}"
 
     try:
-        tg_request("deleteWebhook", {"drop_pending_updates": False})
-    except Exception as e:
-        print("deleteWebhook warning:", e)
+        tgs_bytes = render_text_to_tgs(sess.text, sess.style_key, sess.anim_key)
+        input_sticker = InputSticker(
+            sticker=BufferedInputFile(tgs_bytes, filename="emoji.tgs"),
+            emoji_list=sess.emoji_list,
+            format="animated",
+        )
 
-    offset = 0
-    while True:
         try:
-            updates = tg_request("getUpdates", {"offset": offset, "timeout": 25})
-            for upd in updates.get("result", []):
-                offset = upd["update_id"] + 1
+            await bot.get_sticker_set(name=pack_name)
+            await bot.add_sticker_to_set(user_id=user.id, name=pack_name, sticker=input_sticker)
+        except Exception:
+            await bot.create_new_sticker_set(
+                user_id=user.id,
+                name=pack_name,
+                title=pack_title,
+                stickers=[input_sticker],
+                sticker_type="custom_emoji",
+            )
 
-                if "message" in upd:
-                    msg = upd["message"]
-                    user = msg.get("from", {})
-                    uid = user.get("id")
-                    chat_id = msg["chat"]["id"]
+        await callback.message.answer(
+            f"Готово! Эмодзи добавлен в твой набор:
+https://t.me/addemoji/{pack_name}"
+        )
+    except Exception as e:
+        logger.exception("Ошибка публикации в пак")
+        await callback.message.answer(
+            f"Не удалось добавить в эмодзи-пак: {e}
+"
+            "Убедись, что вы нажали /start в боте и размер TGS не превышает 64 КБ."
+        )
+    await callback.answer()
 
-                    if uid not in ALLOWED_USERS:
-                        continue
 
-                    text = msg.get("text", "")
-                    if text.startswith("/start"):
-                        tg_request("sendMessage", {
-                            "chat_id": chat_id,
-                            "text": "👋 Отправьте мне картинку (PNG, WEBP, JPG или SVG), и я превращу её в плавный анимированный .TGS стикер (60 FPS) с выбором из 50 эффектов!"
-                        })
-                        continue
+@router.callback_query(F.data == "noop")
+async def cb_noop(callback: CallbackQuery):
+    await callback.answer()
 
-                    file_id = None
-                    is_svg = False
-                    if "photo" in msg:
-                        file_id = msg["photo"][-1]["file_id"]
-                    elif "document" in msg:
-                        doc = msg["document"]
-                        mime = doc.get("mime_type", "")
-                        fname = doc.get("file_name", "").lower()
-                        if mime.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg")):
-                            file_id = doc["file_id"]
-                            if "svg" in mime or fname.endswith(".svg"):
-                                is_svg = True
-                    elif "sticker" in msg:
-                        stk = msg["sticker"]
-                        if not stk.get("is_animated") and not stk.get("is_video"):
-                            file_id = stk["file_id"]
 
-                    if file_id:
-                        wait_msg = tg_request("sendMessage", {
-                            "chat_id": chat_id,
-                            "text": "⏳ Обрабатываю изображение..."
-                        })
-                        raw_bytes, fpath = download_tg_file(file_id)
-                        if is_svg or fpath.lower().endswith(".svg"):
-                            if cairosvg is None:
-                                tg_request("editMessageText", {
-                                    "chat_id": chat_id,
-                                    "message_id": wait_msg["result"]["message_id"],
-                                    "text": "❌ SVG не поддерживается на сервере (не установлен cairosvg). Отправьте PNG или WEBP."
-                                })
-                                continue
-                            raw_bytes = cairosvg.svg2png(bytestring=raw_bytes, output_width=512, output_height=512)
+async def main():
+    if BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        raise RuntimeError("Укажите токен бота в переменной окружения BOT_TOKEN")
+    bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+    dp.include_router(router)
+    await dp.start_polling(bot)
 
-                        USER_IMAGES[uid] = raw_bytes
-                        tg_request("editMessageText", {
-                            "chat_id": chat_id,
-                            "message_id": wait_msg["result"]["message_id"],
-                            "text": "✅ Картинка готова! Выберите анимацию (50 эффектов):",
-                            "reply_markup": build_keyboard(0)
-                        })
-
-                elif "callback_query" in upd:
-                    cq = upd["callback_query"]
-                    uid = cq["from"]["id"]
-                    cq_id = cq["id"]
-                    data = cq.get("data", "")
-                    msg = cq.get("message", {})
-                    chat_id = msg.get("chat", {}).get("id")
-                    msg_id = msg.get("message_id")
-
-                    if uid not in ALLOWED_USERS:
-                        tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⛔ Нет доступа", "show_alert": True})
-                        continue
-
-                    if data == "noop":
-                        tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
-                        continue
-
-                    if data.startswith("page:"):
-                        page = int(data.split(":", 1)[1])
-                        tg_request("editMessageReplyMarkup", {
-                            "chat_id": chat_id,
-                            "message_id": msg_id,
-                            "reply_markup": build_keyboard(page)
-                        })
-                        tg_request("answerCallbackQuery", {"callback_query_id": cq_id})
-                        continue
-
-                    if data.startswith("eff:"):
-                        eff_id = data.split(":", 1)[1]
-                        if uid not in USER_IMAGES:
-                            tg_request("answerCallbackQuery", {
-                                "callback_query_id": cq_id,
-                                "text": "⚠️ Сначала отправьте картинку!",
-                                "show_alert": True
-                            })
-                            continue
-
-                        tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🎬 Создаю гладкий .TGS стикер..."})
-                        tgs_bytes = generate_tgs(USER_IMAGES[uid], eff_id)
-                        kb_size = len(tgs_bytes) / 1024.0
-                        eff_label = next((lbl for eid, lbl in EFFECTS if eid == eff_id), eff_id)
-
-                        tg_request(
-                            "sendSticker",
-                            data={"chat_id": chat_id},
-                            files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")}
-                        )
-                        tg_request("sendMessage", {
-                            "chat_id": chat_id,
-                            "text": f"✨ Эффект: {eff_label} ({kb_size:.1f} КБ, 60 FPS)"
-                        })
-
-        except Exception as e:
-            print("Loop error:", e)
-            time.sleep(2)
 
 if __name__ == "__main__":
-    run_bot()
+    asyncio.run(main())
