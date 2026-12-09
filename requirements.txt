@@ -1,2 +1,5 @@
-aiogram>=3.13.0
-fonttools>=4.53.0
+numpy
+opencv-python-headless
+Pillow
+python-telegram-bot
+svgpathtools
