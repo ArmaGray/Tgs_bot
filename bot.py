@@ -124,7 +124,6 @@ def remove_outer_black_background(rgba: np.ndarray, thresh: int = 65) -> np.ndar
     lum = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
 
     dark = (lum < thresh).astype(np.uint8) * 255
-    mask = np.zeros((h + 2, w + 2), np.uint8)
     visited = dark.copy()
 
     seeds = []
@@ -231,7 +230,7 @@ def feature_preserving_downsample(
     h, w = rgba.shape[:2]
     pil = Image.fromarray(rgba)
     rgb_pil = pil.crop((0, 0, w, h)).convert("RGB")
-    sharp_rgb = np.array(rgb_pil.filter(ImageFilter.UnsharpMask(radius=1.5, percent=160, threshold=2)))
+    sharp_rgb = np.array(rgb_pil.filter(ImageFilter.UnsharpMask(radius=1.0, percent=90, threshold=4)))
     rgba_sharp = np.dstack([sharp_rgb, rgba[:, :, 3]])
 
     cell_w = w / float(grid)
@@ -239,30 +238,26 @@ def feature_preserving_downsample(
 
     if detail_mode == "soft":
         dark_ratio_req = 0.30
-        sat_ratio_req = 0.25
+        sat_ratio_req = 0.30
         dark_percentile = 25
     elif detail_mode == "bold":
         dark_ratio_req = 0.14
-        sat_ratio_req = 0.14
+        sat_ratio_req = 0.20
         dark_percentile = 10
     else:
         dark_ratio_req = 0.20
-        sat_ratio_req = 0.18
+        sat_ratio_req = 0.25
         dark_percentile = 15
 
     out = np.zeros((grid, grid, 4), dtype=np.uint8)
 
     for gy_i in range(grid):
-        y1 = int(round(oy + gy_i * cell_h))
-        y2 = int(round(oy + (gy_i + 1) * cell_h))
-        y1 = max(0, min(h - 1, y1))
-        y2 = max(y1 + 1, min(h, y2))
+        y1 = max(0, min(h - 1, int(round(oy + gy_i * cell_h))))
+        y2 = max(y1 + 1, min(h, int(round(oy + (gy_i + 1) * cell_h))))
 
         for gx_i in range(grid):
-            x1 = int(round(ox + gx_i * cell_w))
-            x2 = int(round(ox + (gx_i + 1) * cell_w))
-            x1 = max(0, min(w - 1, x1))
-            x2 = max(x1 + 1, min(w, x2))
+            x1 = max(0, min(w - 1, int(round(ox + gx_i * cell_w))))
+            x2 = max(x1 + 1, min(w, int(round(ox + (gx_i + 1) * cell_w))))
 
             patch = rgba_sharp[y1:y2, x1:x2]
             a_patch = patch[:, :, 3]
@@ -280,16 +275,14 @@ def feature_preserving_downsample(
 
             med_lum = float(np.median(lum))
             dark_pixels = fg_rgb[lum < min(155.0, med_lum - 28.0)]
-            sat_pixels = fg_rgb[sat > 32.0]
+            sat_pixels = fg_rgb[(sat > 45.0) & (lum > 45.0)]
 
             if len(dark_pixels) >= max(1, int(len(fg_rgb) * dark_ratio_req)):
                 d_lum = 0.299 * dark_pixels[:, 0] + 0.587 * dark_pixels[:, 1] + 0.114 * dark_pixels[:, 2]
                 idx = int(np.argsort(d_lum)[min(len(d_lum) - 1, int(len(d_lum) * (dark_percentile / 100.0)))])
                 chosen = dark_pixels[idx]
             elif len(sat_pixels) >= max(1, int(len(fg_rgb) * sat_ratio_req)):
-                s_val = np.max(sat_pixels, axis=1) - np.min(sat_pixels, axis=1)
-                idx = int(np.argmax(s_val))
-                chosen = sat_pixels[idx]
+                chosen = np.median(sat_pixels, axis=0)
             else:
                 cy_p = patch.shape[0] // 2
                 cx_p = patch.shape[1] // 2
@@ -330,9 +323,9 @@ def clean_pixel_palette(grid_rgba: np.ndarray, detail_mode: str = "normal") -> n
         l_val = lum[i]
         s_val = sat[i]
 
-        if s_val > 28.0:
+        if s_val > 45.0 and l_val > 45.0:
             pil_px = Image.fromarray(np.uint8([[[int(r), int(g), int(b)]]]))
-            pil_px = ImageEnhance.Color(pil_px).enhance(1.35)
+            pil_px = ImageEnhance.Color(pil_px).enhance(1.25)
             nr, ng, nb = np.array(pil_px)[0, 0]
             new_rgb[i] = [nr, ng, nb]
         else:
@@ -352,7 +345,6 @@ def clean_pixel_palette(grid_rgba: np.ndarray, detail_mode: str = "normal") -> n
 
 
 def add_pixel_outline(grid_rgba: np.ndarray) -> np.ndarray:
-    h, w = grid_rgba.shape[:2]
     alpha = (grid_rgba[:, :, 3] > 128).astype(np.uint8)
     kernel = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.uint8)
     dilated = cv2.dilate(alpha, kernel, iterations=1)
