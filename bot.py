@@ -368,7 +368,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=Fals
             simplified = smoothed
 
         coords = [
-            [round(off_x + px * cell_w, 1), round(off_y + py * cell_h, 1)]
+            [round(off_x + px * cell_w, 2), round(off_y + py * cell_h, 2)]
             for px, py in simplified
         ]
         polygons.append(coords)
@@ -382,7 +382,7 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
         sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
         sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=smooth)
         if sil_polys:
-            stroke_w = round(max(cell_w, cell_h) * 0.55, 1)
+            stroke_w = round(max(cell_w, cell_h) * 0.55, 2)
             g_items = []
             for poly in sil_polys:
                 n = len(poly)
@@ -442,8 +442,116 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
     return shapes
 
 # ==========================================
-# 5. КОНВЕРТАЦИЯ GIF / КАРТИНКИ В АНИМИРОВАННЫЙ .TGS
+# 5. АВТО-ОБРЕЗКА С УЧЁТОМ ВСЕЙ ТРАЕКТОРИИ ДВИЖЕНИЯ И МАКСИМАЛЬНЫЙ МАСШТАБ 512x512
 # ==========================================
+def detect_solid_bg_color(rgba_img):
+    """Проверяет, есть ли у непрозрачной картинки сплошной однотонный фон по углам."""
+    w, h = rgba_img.size
+    if w < 2 or h < 2:
+        return None
+    px = rgba_img.load()
+    corners = [px[0, 0], px[w - 1, 0], px[0, h - 1], px[w - 1, h - 1]]
+    if any(c[3] < 240 for c in corners):
+        return None
+    base = corners[0][:3]
+    for c in corners[1:]:
+        if abs(c[0] - base[0]) + abs(c[1] - base[1]) + abs(c[2] - base[2]) > 24:
+            return None
+    return base
+
+def strip_solid_background(frames, bg_rgb, tol=28):
+    """Удаляет сплошной однотонный фон снаружи, если GIF/PNG пришёл без альфа-канала."""
+    cleaned = []
+    br, bg, bb = bg_rgb
+    for fr in frames:
+        w, h = fr.size
+        out = fr.copy()
+        px = out.load()
+        visited = [[False] * w for _ in range(h)]
+        stack = []
+        for x in range(w):
+            stack.append((x, 0))
+            stack.append((x, h - 1))
+        for y in range(h):
+            stack.append((0, y))
+            stack.append((w - 1, y))
+
+        while stack:
+            cx, cy = stack.pop()
+            if cx < 0 or cx >= w or cy < 0 or cy >= h or visited[cy][cx]:
+                continue
+            visited[cy][cx] = True
+            r, g, b, a = px[cx, cy]
+            if a == 0 or (abs(r - br) + abs(g - bg) + abs(b - bb) <= tol):
+                px[cx, cy] = (r, g, b, 0)
+                stack.append((cx + 1, cy))
+                stack.append((cx - 1, cy))
+                stack.append((cx, cy + 1))
+                stack.append((cx, cy - 1))
+        cleaned.append(out)
+    return cleaned
+
+def compute_motion_union_bbox(raw_frames, alpha_cutoff=45):
+    """
+    Вычисляет единый ограничивающий прямоугольник (Union Bounding Box)
+    сразу по ВСЕМ кадрам анимации с учётом всей амплитуды движения объекта.
+    """
+    union_bbox = None
+    for fr in raw_frames:
+        alpha = fr.getchannel("A").point(lambda a: 255 if a > alpha_cutoff else 0)
+        bb = alpha.getbbox()
+        if bb:
+            if union_bbox is None:
+                union_bbox = bb
+            else:
+                union_bbox = (
+                    min(union_bbox[0], bb[0]),
+                    min(union_bbox[1], bb[1]),
+                    max(union_bbox[2], bb[2]),
+                    max(union_bbox[3], bb[3]),
+                )
+    return union_bbox
+
+def trim_empty_grid_borders(mapped_grids):
+    """
+    Вторая ступень обрезки: удаляет пустые строки и столбцы по краям уже после
+    квантования в пиксельную сетку, чтобы не оставалось ни одного лишнего пустого пикселя.
+    """
+    if not mapped_grids or not mapped_grids[0]:
+        return mapped_grids
+    gh = len(mapped_grids)
+    # mapped_grids — список кадров, каждый кадр [gh][gw]
+    gh = len(mapped_grids[0])
+    gw = len(mapped_grids[0][0])
+
+    min_x, min_y = gw, gh
+    max_x, max_y = -1, -1
+
+    for grid in mapped_grids:
+        for y in range(gh):
+            for x in range(gw):
+                if grid[y][x] is not None:
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+                    if y < min_y:
+                        min_y = y
+                    if y > max_y:
+                        max_y = y
+
+    if max_x < min_x or max_y < min_y:
+        return mapped_grids
+
+    if min_x == 0 and min_y == 0 and max_x == gw - 1 and max_y == gh - 1:
+        return mapped_grids
+
+    trimmed = []
+    for grid in mapped_grids:
+        new_g = [row[min_x:max_x + 1] for row in grid[min_y:max_y + 1]]
+        trimmed.append(new_g)
+    return trimmed
+
 def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
     im = Image.open(io.BytesIO(file_bytes))
 
@@ -472,21 +580,15 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
         raw_frames = sampled_frames
         durations_ms = sampled_durs
 
-    union_bbox = None
-    for fr in raw_frames:
-        alpha = fr.getchannel("A").point(lambda a: 255 if a > 90 else 0)
-        bb = alpha.getbbox()
-        if bb:
-            if union_bbox is None:
-                union_bbox = bb
-            else:
-                union_bbox = (
-                    min(union_bbox[0], bb[0]),
-                    min(union_bbox[1], bb[1]),
-                    max(union_bbox[2], bb[2]),
-                    max(union_bbox[3], bb[3]),
-                )
+    # Если у исходника нет прозрачности, но есть однотонный фон по углам — аккуратно убираем его
+    alpha_extrema = raw_frames[0].getchannel("A").getextrema()
+    if alpha_extrema == (255, 255):
+        bg_col = detect_solid_bg_color(raw_frames[0])
+        if bg_col is not None:
+            raw_frames = strip_solid_background(raw_frames, bg_col)
 
+    # 1. Жёсткая обрезка пустых полей по краям с учётом всей траектории движения по всем кадрам
+    union_bbox = compute_motion_union_bbox(raw_frames, alpha_cutoff=45)
     if union_bbox:
         raw_frames = [fr.crop(union_bbox) for fr in raw_frames]
 
@@ -524,8 +626,16 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
 
     mapped_grids = [map_grid_to_palette(g, palette) for g in cleaned_grids]
 
-    canvas_area = 472.0
-    cell_size = min(canvas_area / gw, canvas_area / gh)
+    # 2. Финальная зачистка пустых рядов/колонок пиксельной сетки по всем кадрам движения
+    mapped_grids = trim_empty_grid_borders(mapped_grids)
+    gh = len(mapped_grids[0])
+    gw = len(mapped_grids[0][0])
+
+    # 3. Максимальный размер в рамках 512x512 без выхода за края (с учётом толщины обводки, если включена)
+    stroke_pad = (512.0 / max(gw, gh)) * 0.6 if outline else 0.0
+    target_box = 512.0 - stroke_pad
+    cell_size = min(target_box / gw, target_box / gh)
+
     final_w = gw * cell_size
     final_h = gh * cell_size
     off_x = (512.0 - final_w) / 2.0
