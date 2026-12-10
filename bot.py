@@ -12,7 +12,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from PIL import Image, ImageSequence
 
 # ==========================================
-# 1. МГНОВЕННЫЙ ЗАПУСК HTTP-ПОРТА ДЛЯ RENDER
+# 1. МГНОВЕННЫЙ ЗАПУСК HTTP-ПОРТА И ПРОБУЖДЕНИЯ ДЛЯ RENDER
 # ==========================================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -30,7 +30,22 @@ def start_health_server():
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
 
+def self_ping_worker():
+    """Фоновый пингер: стучится по внешнему URL Render каждые 8 минут, чтобы не уснуть."""
+    time.sleep(25)
+    while True:
+        external_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip() or os.environ.get("SELF_URL", "").strip()
+        if external_url:
+            try:
+                req = urllib.request.Request(external_url, headers={"User-Agent": "RenderKeepAlive/1.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    resp.read()
+            except Exception as e:
+                print(f"[KeepAlive] Ping warning: {e}")
+        time.sleep(480)
+
 start_health_server()
+threading.Thread(target=self_ping_worker, daemon=True).start()
 
 # ==========================================
 # 2. КОНФИГУРАЦИЯ И СОСТОЯНИЕ ПОЛЬЗОВАТЕЛЕЙ
@@ -46,14 +61,6 @@ if env_users:
 
 ALLOWED_USERS = DEFAULT_ALLOWED
 
-# Состояние каждого пользователя:
-# {
-#   "grid": 24,
-#   "mode": "ref",      # "soft" (Мягче), "ref" (Эталон деталей), "sharp" (Чётче лицо)
-#   "outline": False,   # ПО УМОЛЧАНИЮ ОТКЛЮЧЕНА!
-#   "last_gif": bytes,
-#   "last_name": str
-# }
 USER_STATE = {}
 LAST_SEND_TS = {}
 SEND_LOCK = threading.Lock()
@@ -73,16 +80,10 @@ def get_user_state(uid):
 # 3. ЗАЩИТА ОТ СПАМА / FLOOD CONTROL TELEGRAM
 # ==========================================
 def safe_tg_request(method, data=None, files=None, max_retries=6):
-    """
-    Выполняет запрос к Telegram Bot API с:
-    1. Мягкой очередью (пауза между отправками медиа/стикеров в один чат)
-    2. Автоматическим перехватом HTTP 429 (Too Many Requests: retry after N)
-    """
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     chat_id = (data or {}).get("chat_id")
 
     for attempt in range(max_retries):
-        # Ограничиваем частоту отправки стикеров/документов в один чат (не чаще 1 раза в 1.6 сек)
         if chat_id and method in ("sendSticker", "sendDocument", "sendPhoto"):
             with SEND_LOCK:
                 now = time.time()
@@ -136,6 +137,8 @@ def safe_tg_request(method, data=None, files=None, max_retries=6):
                 print(f"[FloodControl] {method}: ждём {sleep_sec} сек...")
                 time.sleep(sleep_sec)
                 continue
+            if e.code == 409:
+                raise RuntimeError("HTTP 409 Conflict: запущен второй экземпляр бота")
             raise RuntimeError(f"Telegram HTTP {e.code}: {err_body}")
         except Exception as e:
             if attempt == max_retries - 1:
@@ -172,15 +175,8 @@ def rgb_to_hsv(r, g, b):
     return h, s, v
 
 def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
-    """
-    Убирает цветную бахрому (хроматические аберрации) по краям пиксель-арта и антиалиасинга:
-    1. Схлопывает около-чёрные и около-белые/серые пиксели со слабой насыщенностью в чистый нейтральный тон.
-    2. Подавляет одиночные 1-пиксельные цветные ореолы на границе с прозрачностью или чёрным контуром,
-       заменяя их на цвет соседнего основного пикселя.
-    """
     cleaned = [[None] * gw for _ in range(gh)]
 
-    # Шаг 1: Нейтрализация паразитных оттенков на тёмных/светлых/серых пикселях
     desat_s_thresh = 0.28 if mode == "soft" else (0.22 if mode == "ref" else 0.16)
     dark_v_thresh = 0.24 if mode != "sharp" else 0.18
 
@@ -192,14 +188,12 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
             r, g, b, a = cell
             h, s, v = rgb_to_hsv(r, g, b)
 
-            # Очень тёмные пиксели с цветным шумом -> чистый чёрный/тёмно-серый
             if v < dark_v_thresh and s < 0.55:
                 lum = int(round((r + g + b) / 3.0))
                 if lum < 32:
                     cleaned[y][x] = (0, 0, 0, a)
                 else:
                     cleaned[y][x] = (lum, lum, lum, a)
-            # Слабонасыщенные пиксели (серая бахрома на белом/чёрном) -> нейтральный серый/белый
             elif s < desat_s_thresh:
                 lum = int(round(0.299 * r + 0.587 * g + 0.114 * b))
                 if lum > 235:
@@ -211,7 +205,6 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
             else:
                 cleaned[y][x] = (r, g, b, a)
 
-    # Шаг 2: Подавление тонкой 1-пиксельной цветной бахромы (аберраций) по краям объекта
     result = [row[:] for row in cleaned]
     for y in range(gh):
         for x in range(gw):
@@ -221,9 +214,8 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
             r, g, b, a = cell
             _, s, v = rgb_to_hsv(r, g, b)
             if s < 0.15:
-                continue  # Нейтральные пиксели не трогаем
+                continue
 
-            # Проверяем соседей 3x3
             same_color_neighbors = 0
             opaque_neighbors = 0
             neutral_neighbors = []
@@ -246,12 +238,9 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
                         else:
                             colored_neighbors.append((nr, ng, nb, na))
 
-            # Если цветной пиксель стоит на краю (есть прозрачность) и у него нет ни одного соседа своего цвета —
-            # это типичная хроматическая аберрация! Заменяем на доминирующий соседний цвет.
             is_edge = opaque_neighbors < 8
             if is_edge and same_color_neighbors == 0:
                 if neutral_neighbors:
-                    # Берём ближайший по яркости нейтральный сосед (обычно белый или чёрный)
                     best_n = min(neutral_neighbors, key=lambda c: abs((c[0]+c[1]+c[2]) - (r+g+b)))
                     result[y][x] = (best_n[0], best_n[1], best_n[2], a)
                 elif colored_neighbors:
@@ -261,7 +250,6 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
     return result
 
 def build_global_palette(frames_grids, max_colors=12):
-    """Строит общую чистую палитру для всех кадров анимации без паразитных цветов."""
     color_counts = {}
     for grid in frames_grids:
         for row in grid:
@@ -269,7 +257,6 @@ def build_global_palette(frames_grids, max_colors=12):
                 if cell is None:
                     continue
                 r, g, b, _ = cell
-                # Квантование с шагом 16 для объединения микро-оттенков
                 qr = min(255, int(round(r / 16.0) * 16))
                 qg = min(255, int(round(g / 16.0) * 16))
                 qb = min(255, int(round(b / 16.0) * 16))
@@ -279,7 +266,6 @@ def build_global_palette(frames_grids, max_colors=12):
     if not color_counts:
         return []
 
-    # Фильтруем редкий цветовой мусор (< 0.3% от всех пикселей), если цветов много
     total_px = sum(color_counts.values())
     min_freq = max(1, int(total_px * 0.0025))
     sorted_colors = sorted(color_counts.items(), key=lambda x: x[1], reverse=True)
@@ -290,7 +276,6 @@ def build_global_palette(frames_grids, max_colors=12):
             break
         if cnt < min_freq and len(palette) >= 3:
             continue
-        # Не добавляем почти дублирующие цвета
         if any((col[0]-p[0])**2 + (col[1]-p[1])**2 + (col[2]-p[2])**2 < 900 for p in palette):
             continue
         palette.append(col)
@@ -318,10 +303,6 @@ def map_grid_to_palette(grid, palette):
     return mapped
 
 def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=False):
-    """
-    Трассирует точные векторные контуры по сетке пикселей (без диагональных артефактов)
-    и объединяет соседние пиксели одного цвета в цельные полигоны.
-    """
     edges = {}
 
     def add_edge(p1, p2):
@@ -331,16 +312,12 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=Fals
         for x in range(gw):
             if not mask[y][x]:
                 continue
-            # Верхнее ребро
             if y == 0 or not mask[y - 1][x]:
                 add_edge((x, y), (x + 1, y))
-            # Правое ребро
             if x == gw - 1 or not mask[y][x + 1]:
                 add_edge((x + 1, y), (x + 1, y + 1))
-            # Нижнее ребро
             if y == gh - 1 or not mask[y + 1][x]:
                 add_edge((x + 1, y + 1), (x, y + 1))
-            # Левое ребро
             if x == 0 or not mask[y][x - 1]:
                 add_edge((x, y + 1), (x, y))
 
@@ -366,7 +343,6 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=Fals
         if len(chain) < 4:
             continue
 
-        # Удаляем коллинеарные точки на прямых участках (сильно уменьшает вес TGS!)
         simplified = []
         n = len(chain)
         for i in range(n):
@@ -381,7 +357,6 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=Fals
         if len(simplified) < 3:
             continue
 
-        # Опциональное мягкое сглаживание углов (режим "Мягче")
         if smooth and len(simplified) >= 4:
             smoothed = []
             m = len(simplified)
@@ -403,7 +378,6 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=Fals
 def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth=False, outline=False):
     shapes = []
 
-    # 1. Опциональная обводка (ТОЛЬКО если outline=True, по умолчанию False)
     if outline:
         sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
         sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=smooth)
@@ -434,7 +408,6 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
             })
             shapes.append({"ty": "gr", "it": g_items})
 
-    # 2. Основные цветовые слои
     for col in palette:
         mask = [[1 if mapped_grid[y][x] == col else 0 for x in range(gw)] for y in range(gh)]
         polys = trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=smooth)
@@ -488,7 +461,6 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
     if not raw_frames:
         raise ValueError("Не удалось прочитать кадры изображения")
 
-    # Ограничиваем число кадров до 24 (чтобы TGS укладывался в лимит 64 КБ Telegram)
     if len(raw_frames) > 24:
         step = len(raw_frames) / 24.0
         sampled_frames = []
@@ -500,7 +472,6 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
         raw_frames = sampled_frames
         durations_ms = sampled_durs
 
-    # Находим общий bounding box по всем кадрам, чтобы анимация не прыгала
     union_bbox = None
     for fr in raw_frames:
         alpha = fr.getchannel("A").point(lambda a: 255 if a > 90 else 0)
@@ -523,7 +494,6 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
     if w == 0 or h == 0:
         raise ValueError("Пустое изображение")
 
-    # Сохраняем пропорции внутри сетки grid_size x grid_size
     if w >= h:
         gw = grid_size
         gh = max(4, int(round(grid_size * (h / w))))
@@ -544,7 +514,6 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
                 r, g, b, a = px[y * gw + x]
                 if a >= alpha_thresh:
                     grid[y][x] = (r, g, b, a)
-        # Подавляем хроматические аберрации!
         cleaned = suppress_chromatic_aberration(grid, gw, gh, mode=mode)
         cleaned_grids.append(cleaned)
 
@@ -555,7 +524,6 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
 
     mapped_grids = [map_grid_to_palette(g, palette) for g in cleaned_grids]
 
-    # Масштабируем на холст 512x512 с безопасным отступом
     canvas_area = 472.0
     cell_size = min(canvas_area / gw, canvas_area / gh)
     final_w = gw * cell_size
@@ -565,7 +533,6 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
 
     fps = 30
     total_sec = sum(durations_ms) / 1000.0
-    # Telegram TGS допускает максимум 3.0 секунды на стикер
     if total_sec > 2.95:
         scale_t = 2.95 / total_sec
         durations_ms = [max(33, int(round(d * scale_t))) for d in durations_ms]
@@ -641,7 +608,7 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
     return tgs_bytes, meta
 
 # ==========================================
-# 6. КЛАВИАТУРА НАСТРОЕК (ОБВОДКА ПО УМОЛЧАНИЮ ВЫКЛ)
+# 6. КЛАВИАТУРА НАСТРОЕК
 # ==========================================
 def build_settings_keyboard(state):
     g = state["grid"]
@@ -668,7 +635,7 @@ def build_settings_keyboard(state):
     return {"inline_keyboard": [row_grid, row_mode, row_outline]}
 
 # ==========================================
-# 7. ПАКЕТНАЯ ОБРАБОТКА ZIP-АРХИВА (БЕЗ СПАМА В ЧАТ!)
+# 7. ПАКЕТНАЯ ОБРАБОТКА ZIP-АРХИВА
 # ==========================================
 def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
     state = get_user_state(uid)
@@ -732,7 +699,6 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
         })
         return
 
-    # Упаковываем все готовые .TGS в один результирующий ZIP-архив
     out_buf = io.BytesIO()
     with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
         used_names = set()
@@ -767,31 +733,53 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
         pass
 
 # ==========================================
-# 8. ОСНОВНОЙ ЦИКЛ ПОЛЛИНГА
+# 8. ОБРАБОТКА ОДИНОЧНЫХ ФАЙЛОВ В ОТДЕЛЬНОМ ПОТОКЕ
 # ==========================================
 def send_single_tgs_result(chat_id, uid, file_bytes, orig_name="sticker.gif"):
-    state = get_user_state(uid)
-    state["last_gif"] = file_bytes
-    state["last_name"] = orig_name
+    try:
+        state = get_user_state(uid)
+        state["last_gif"] = file_bytes
+        state["last_name"] = orig_name
 
-    tgs_bytes, meta = convert_gif_to_tgs(
-        file_bytes,
-        grid_size=state["grid"],
-        mode=state["mode"],
-        outline=state["outline"]
-    )
+        tgs_bytes, meta = convert_gif_to_tgs(
+            file_bytes,
+            grid_size=state["grid"],
+            mode=state["mode"],
+            outline=state["outline"]
+        )
 
-    safe_tg_request(
-        "sendSticker",
-        data={"chat_id": chat_id},
-        files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")}
-    )
-    safe_tg_request("sendMessage", {
-        "chat_id": chat_id,
-        "text": f"Готово! Сетка {meta['grid']} | {meta['frames']} кадр. ({meta['sec']} сек) | {meta['kb']} КБ",
-        "reply_markup": build_settings_keyboard(state)
-    })
+        safe_tg_request(
+            "sendSticker",
+            data={"chat_id": chat_id},
+            files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")}
+        )
+        safe_tg_request("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"Готово! Сетка {meta['grid']} | {meta['frames']} кадр. ({meta['sec']} сек) | {meta['kb']} КБ",
+            "reply_markup": build_settings_keyboard(state)
+        })
+    except Exception as e:
+        safe_tg_request("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"❌ Ошибка обработки: {e}"
+        })
 
+def handle_incoming_file(chat_id, uid, file_id, file_name, is_zip):
+    try:
+        raw_bytes, _ = download_tg_file(file_id)
+        if is_zip:
+            process_zip_archive(chat_id, uid, raw_bytes, file_name)
+        else:
+            send_single_tgs_result(chat_id, uid, raw_bytes, file_name)
+    except Exception as e:
+        safe_tg_request("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"❌ Ошибка загрузки файла: {e}"
+        })
+
+# ==========================================
+# 9. ОСНОВНОЙ ЦИКЛ ПОЛЛИНГА
+# ==========================================
 def run_bot():
     if not BOT_TOKEN:
         print("ERROR: BOT_TOKEN is not set")
@@ -862,21 +850,11 @@ def run_bot():
                             file_name = "sticker.webp"
 
                     if file_id:
-                        try:
-                            raw_bytes, _ = download_tg_file(file_id)
-                            if is_zip:
-                                threading.Thread(
-                                    target=process_zip_archive,
-                                    args=(chat_id, uid, raw_bytes, file_name),
-                                    daemon=True
-                                ).start()
-                            else:
-                                send_single_tgs_result(chat_id, uid, raw_bytes, file_name)
-                        except Exception as e:
-                            safe_tg_request("sendMessage", {
-                                "chat_id": chat_id,
-                                "text": f"❌ Ошибка обработки: {e}"
-                            })
+                        threading.Thread(
+                            target=handle_incoming_file,
+                            args=(chat_id, uid, file_id, file_name, is_zip),
+                            daemon=True
+                        ).start()
 
                 elif "callback_query" in upd:
                     cq = upd["callback_query"]
@@ -914,17 +892,19 @@ def run_bot():
                             pass
 
                         if state.get("last_gif"):
-                            try:
-                                send_single_tgs_result(chat_id, uid, state["last_gif"], state["last_name"])
-                            except Exception as e:
-                                safe_tg_request("sendMessage", {
-                                    "chat_id": chat_id,
-                                    "text": f"Ошибка пересборки: {e}"
-                                })
+                            threading.Thread(
+                                target=send_single_tgs_result,
+                                args=(chat_id, uid, state["last_gif"], state["last_name"]),
+                                daemon=True
+                            ).start()
 
         except Exception as e:
-            print("Loop error:", e)
-            time.sleep(2)
+            err_str = str(e)
+            print("Loop error:", err_str)
+            if "409" in err_str:
+                time.sleep(10)
+            else:
+                time.sleep(2)
 
 if __name__ == "__main__":
     run_bot()
