@@ -5,14 +5,21 @@ import gzip
 import math
 import time
 import zipfile
+import tempfile
 import threading
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from PIL import Image, ImageSequence
 
+try:
+    import imageio.v3 as iio
+    HAS_IMAGEIO = True
+except Exception:
+    HAS_IMAGEIO = False
+
 # ==========================================
-# 1. МГНОВЕННЫЙ ЗАПУСК HTTP-ПОРТА И ПРОБУЖДЕНИЯ ДЛЯ RENDER
+# 1. МГНОВЕННЫЙ ЗАПУСК HTTP-ПОРТА И ПРОБУЖДЕНИЯ ДЛЯ RENDER + UPTIMEROBOT
 # ==========================================
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -20,6 +27,11 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
         self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
 
     def log_message(self, format, *args):
         pass
@@ -41,7 +53,7 @@ def self_ping_worker():
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     resp.read()
             except Exception as e:
-                print(f"[KeepAlive] Ping warning: {e}")
+                print(f"[KeepAlive] Ping warning: {e}", flush=True)
         time.sleep(480)
 
 start_health_server()
@@ -64,6 +76,7 @@ ALLOWED_USERS = DEFAULT_ALLOWED
 USER_STATE = {}
 LAST_SEND_TS = {}
 SEND_LOCK = threading.Lock()
+WORKER_SEMAPHORE = threading.Semaphore(2)
 
 def get_user_state(uid):
     if uid not in USER_STATE:
@@ -121,7 +134,7 @@ def safe_tg_request(method, data=None, files=None, max_retries=6):
                     headers={"Content-Type": "application/json"}
                 )
 
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=60) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
         except urllib.error.HTTPError as e:
@@ -134,7 +147,7 @@ def safe_tg_request(method, data=None, files=None, max_retries=6):
                 except Exception:
                     pass
                 sleep_sec = retry_after + 1.5
-                print(f"[FloodControl] {method}: ждём {sleep_sec} сек...")
+                print(f"[FloodControl] {method}: ждём {sleep_sec} сек...", flush=True)
                 time.sleep(sleep_sec)
                 continue
             if e.code == 409:
@@ -151,7 +164,7 @@ def download_tg_file(file_id):
     info = safe_tg_request("getFile", {"file_id": file_id})
     file_path = info["result"]["file_path"]
     dl_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
-    with urllib.request.urlopen(dl_url, timeout=45) as resp:
+    with urllib.request.urlopen(dl_url, timeout=60) as resp:
         return resp.read(), file_path
 
 # ==========================================
@@ -519,8 +532,6 @@ def trim_empty_grid_borders(mapped_grids):
     """
     if not mapped_grids or not mapped_grids[0]:
         return mapped_grids
-    gh = len(mapped_grids)
-    # mapped_grids — список кадров, каждый кадр [gh][gw]
     gh = len(mapped_grids[0])
     gw = len(mapped_grids[0][0])
 
@@ -552,47 +563,104 @@ def trim_empty_grid_borders(mapped_grids):
         trimmed.append(new_g)
     return trimmed
 
-def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
-    im = Image.open(io.BytesIO(file_bytes))
-
+def extract_frames_universal(file_bytes, orig_name="anim.gif"):
+    """
+    Универсальный декодер кадров:
+    1) Сначала пытается открыть как GIF/WEBP/PNG/APNG через Pillow (для мелких и стандартных гифок).
+    2) Если это MP4/WEBM (Telegram пережал крупную GIF в видео) — декодирует через imageio-ffmpeg.
+    """
     raw_frames = []
     durations_ms = []
 
-    for frame in ImageSequence.Iterator(im):
-        rgba = frame.convert("RGBA")
-        raw_frames.append(rgba)
-        dur = frame.info.get("duration", 100)
-        if not dur or dur < 20:
-            dur = 100
-        durations_ms.append(dur)
+    try:
+        im = Image.open(io.BytesIO(file_bytes))
+        for frame in ImageSequence.Iterator(im):
+            rgba = frame.convert("RGBA")
+            raw_frames.append(rgba)
+            dur = frame.info.get("duration", 100)
+            if not dur or dur < 20:
+                dur = 100
+            durations_ms.append(dur)
+        if raw_frames:
+            return raw_frames, durations_ms
+    except Exception:
+        pass
+
+    # Fallback для MP4/WEBM (когда Telegram сжал крупный GIF в видео)
+    if not HAS_IMAGEIO:
+        raise ValueError(
+            "Telegram сжал крупный GIF в видео (MP4). Добавьте 'imageio[ffmpeg]' в requirements.txt на Render."
+        )
+
+    ext = os.path.splitext(orig_name)[1].lower()
+    if ext not in (".mp4", ".webm", ".mov", ".avi", ".mkv"):
+        ext = ".mp4"
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            tmp.write(file_bytes)
+            tmp_path = tmp.name
+
+        try:
+            props = iio.improps(tmp_path)
+            fps_val = getattr(props, "fps", None)
+        except Exception:
+            fps_val = None
+
+        if not fps_val or fps_val <= 0 or fps_val > 120:
+            fps_val = 24.0
+        frame_dur = max(25, int(round(1000.0 / fps_val)))
+
+        for idx, frame_arr in enumerate(iio.imiter(tmp_path)):
+            if idx >= 180:
+                break
+            pil_img = Image.fromarray(frame_arr).convert("RGBA")
+            if max(pil_img.size) > 512:
+                pil_img.thumbnail((512, 512), Image.Resampling.BILINEAR)
+            raw_frames.append(pil_img)
+            durations_ms.append(frame_dur)
+
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
     if not raw_frames:
-        raise ValueError("Не удалось прочитать кадры изображения")
+        raise ValueError("Не удалось извлечь кадры из файла")
 
-    if len(raw_frames) > 24:
-        step = len(raw_frames) / 24.0
+    return raw_frames, durations_ms
+
+def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None):
+    frames = list(raw_frames)
+    durs = list(durations_ms)
+
+    if len(frames) > max_frames:
+        step = len(frames) / float(max_frames)
         sampled_frames = []
         sampled_durs = []
-        for i in range(24):
+        for i in range(max_frames):
             idx = int(i * step)
-            sampled_frames.append(raw_frames[idx])
-            sampled_durs.append(int(durations_ms[idx] * step))
-        raw_frames = sampled_frames
-        durations_ms = sampled_durs
+            sampled_frames.append(frames[idx])
+            sampled_durs.append(int(durs[idx] * step))
+        frames = sampled_frames
+        durs = sampled_durs
 
     # Если у исходника нет прозрачности, но есть однотонный фон по углам — аккуратно убираем его
-    alpha_extrema = raw_frames[0].getchannel("A").getextrema()
+    alpha_extrema = frames[0].getchannel("A").getextrema()
     if alpha_extrema == (255, 255):
-        bg_col = detect_solid_bg_color(raw_frames[0])
+        bg_col = detect_solid_bg_color(frames[0])
         if bg_col is not None:
-            raw_frames = strip_solid_background(raw_frames, bg_col)
+            frames = strip_solid_background(frames, bg_col)
 
     # 1. Жёсткая обрезка пустых полей по краям с учётом всей траектории движения по всем кадрам
-    union_bbox = compute_motion_union_bbox(raw_frames, alpha_cutoff=45)
+    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=45)
     if union_bbox:
-        raw_frames = [fr.crop(union_bbox) for fr in raw_frames]
+        frames = [fr.crop(union_bbox) for fr in frames]
 
-    w, h = raw_frames[0].size
+    w, h = frames[0].size
     if w == 0 or h == 0:
         raise ValueError("Пустое изображение")
 
@@ -606,20 +674,24 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
     resample_filter = Image.Resampling.BILINEAR if mode == "soft" else Image.Resampling.NEAREST
 
     cleaned_grids = []
-    for fr in raw_frames:
+    for fr in frames:
         small = fr.resize((gw, gh), resample_filter)
-        px = list(small.getdata())
+        raw_bytes = small.tobytes()
         grid = [[None] * gw for _ in range(gh)]
         alpha_thresh = 135 if mode == "sharp" else 115
         for y in range(gh):
+            row_off = y * gw * 4
             for x in range(gw):
-                r, g, b, a = px[y * gw + x]
+                p_off = row_off + x * 4
+                a = raw_bytes[p_off + 3]
                 if a >= alpha_thresh:
-                    grid[y][x] = (r, g, b, a)
+                    grid[y][x] = (raw_bytes[p_off], raw_bytes[p_off + 1], raw_bytes[p_off + 2], a)
         cleaned = suppress_chromatic_aberration(grid, gw, gh, mode=mode)
         cleaned_grids.append(cleaned)
 
-    max_colors = 10 if mode == "soft" else (14 if mode == "ref" else 18)
+    if max_colors is None:
+        max_colors = 10 if mode == "soft" else (14 if mode == "ref" else 18)
+
     palette = build_global_palette(cleaned_grids, max_colors=max_colors)
     if not palette:
         raise ValueError("Не найдены непрозрачные пиксели")
@@ -642,11 +714,11 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
     off_y = (512.0 - final_h) / 2.0
 
     fps = 30
-    total_sec = sum(durations_ms) / 1000.0
+    total_sec = sum(durs) / 1000.0
     if total_sec > 2.95:
         scale_t = 2.95 / total_sec
-        durations_ms = [max(33, int(round(d * scale_t))) for d in durations_ms]
-        total_sec = sum(durations_ms) / 1000.0
+        durs = [max(33, int(round(d * scale_t))) for d in durs]
+        total_sec = sum(durs) / 1000.0
 
     total_frames = max(1, int(round(total_sec * fps)))
     smooth_flag = (mode == "soft")
@@ -659,7 +731,7 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
         if idx == num_f - 1:
             end_f = total_frames
         else:
-            dur_f = max(1, int(round((durations_ms[idx] / 1000.0) * fps)))
+            dur_f = max(1, int(round((durs[idx] / 1000.0) * fps)))
             end_f = min(total_frames, curr_f + dur_f)
         if end_f <= curr_f:
             end_f = curr_f + 1
@@ -717,6 +789,36 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False):
     }
     return tgs_bytes, meta
 
+def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif"):
+    raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
+
+    # Стандартный проход (не трогает мелкие гифки 1-3 КБ — они проходят с первого раза)
+    tgs_bytes, meta = _render_tgs_from_raw(
+        raw_frames, durations_ms, grid_size=grid_size, mode=mode, outline=outline, max_frames=24
+    )
+
+    # Если крупный файл превысил строгий лимит Telegram в 64 КБ — плавно ужимаем кадры/цвета
+    if len(tgs_bytes) > 63500:
+        fallback_steps = [
+            (18, 12, grid_size, False),
+            (14, 10, min(grid_size, 24), False),
+            (10, 8, min(grid_size, 20), False),
+            (8, 6, 18, False),
+        ]
+        for mf, mc, gs, sm_out in fallback_steps:
+            tgs_bytes, meta = _render_tgs_from_raw(
+                raw_frames, durations_ms,
+                grid_size=gs,
+                mode=("ref" if mode == "soft" else mode),
+                outline=(outline and sm_out),
+                max_frames=mf,
+                max_colors=mc
+            )
+            if len(tgs_bytes) <= 63500:
+                break
+
+    return tgs_bytes, meta
+
 # ==========================================
 # 6. КЛАВИАТУРА НАСТРОЕК
 # ==========================================
@@ -755,7 +857,7 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
     })
     status_mid = status_msg["result"]["message_id"]
 
-    supported_ext = (".gif", ".png", ".webp", ".jpg", ".jpeg")
+    supported_ext = (".gif", ".png", ".webp", ".jpg", ".jpeg", ".mp4", ".webm")
     converted_files = []
     errors = []
 
@@ -772,7 +874,7 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
             safe_tg_request("editMessageText", {
                 "chat_id": chat_id,
                 "message_id": status_mid,
-                "text": "⚠️ В архиве не найдено подходящих изображений (GIF, PNG, WEBP, JPG)."
+                "text": "⚠️ В архиве не найдено подходящих изображений (GIF, PNG, WEBP, JPG, MP4)."
             })
             return
 
@@ -785,7 +887,8 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
                     raw_item,
                     grid_size=state["grid"],
                     mode=state["mode"],
-                    outline=state["outline"]
+                    outline=state["outline"],
+                    orig_name=info.filename
                 )
                 converted_files.append((f"{base_name}.tgs", tgs_data))
             except Exception as e:
@@ -848,14 +951,16 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
 def send_single_tgs_result(chat_id, uid, file_bytes, orig_name="sticker.gif"):
     try:
         state = get_user_state(uid)
-        state["last_gif"] = file_bytes
-        state["last_name"] = orig_name
+        if len(file_bytes) <= 2 * 1024 * 1024:
+            state["last_gif"] = file_bytes
+            state["last_name"] = orig_name
 
         tgs_bytes, meta = convert_gif_to_tgs(
             file_bytes,
             grid_size=state["grid"],
             mode=state["mode"],
-            outline=state["outline"]
+            outline=state["outline"],
+            orig_name=orig_name
         )
 
         safe_tg_request(
@@ -869,38 +974,69 @@ def send_single_tgs_result(chat_id, uid, file_bytes, orig_name="sticker.gif"):
             "reply_markup": build_settings_keyboard(state)
         })
     except Exception as e:
-        safe_tg_request("sendMessage", {
-            "chat_id": chat_id,
-            "text": f"❌ Ошибка обработки: {e}"
-        })
+        print(f"[ConvertError] {orig_name}: {e}", flush=True)
+        try:
+            safe_tg_request("sendMessage", {
+                "chat_id": chat_id,
+                "text": f"❌ Ошибка обработки ({orig_name}): {e}"
+            })
+        except Exception:
+            pass
 
-def handle_incoming_file(chat_id, uid, file_id, file_name, is_zip):
-    try:
-        raw_bytes, _ = download_tg_file(file_id)
-        if is_zip:
-            process_zip_archive(chat_id, uid, raw_bytes, file_name)
-        else:
-            send_single_tgs_result(chat_id, uid, raw_bytes, file_name)
-    except Exception as e:
-        safe_tg_request("sendMessage", {
-            "chat_id": chat_id,
-            "text": f"❌ Ошибка загрузки файла: {e}"
-        })
+def handle_incoming_file(chat_id, uid, file_id, file_name, is_zip, file_size=0):
+    with WORKER_SEMAPHORE:
+        status_mid = None
+        try:
+            if file_size and file_size > 20 * 1024 * 1024:
+                safe_tg_request("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": "⚠️ Файл больше 20 МБ — Telegram Bot API не даёт скачивать такие крупные файлы. Сожмите GIF или отправьте в архиве поменьше."
+                })
+                return
+
+            if not is_zip and file_size and file_size > 300 * 1024:
+                st = safe_tg_request("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": "⏳ Обрабатываю крупный файл, секунду..."
+                })
+                status_mid = st["result"]["message_id"]
+
+            raw_bytes, _ = download_tg_file(file_id)
+            if is_zip:
+                process_zip_archive(chat_id, uid, raw_bytes, file_name)
+            else:
+                send_single_tgs_result(chat_id, uid, raw_bytes, file_name)
+        except Exception as e:
+            print(f"[DownloadError] {file_name}: {e}", flush=True)
+            try:
+                safe_tg_request("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": f"❌ Ошибка загрузки файла ({file_name}): {e}"
+                })
+            except Exception:
+                pass
+        finally:
+            if status_mid:
+                try:
+                    safe_tg_request("deleteMessage", {"chat_id": chat_id, "message_id": status_mid})
+                except Exception:
+                    pass
 
 # ==========================================
 # 9. ОСНОВНОЙ ЦИКЛ ПОЛЛИНГА
 # ==========================================
 def run_bot():
     if not BOT_TOKEN:
-        print("ERROR: BOT_TOKEN is not set")
+        print("ERROR: BOT_TOKEN is not set", flush=True)
         while True:
             time.sleep(60)
 
     try:
         safe_tg_request("deleteWebhook", {"drop_pending_updates": False})
     except Exception as e:
-        print("deleteWebhook warning:", e)
+        print("deleteWebhook warning:", e, flush=True)
 
+    print("Bot started successfully!", flush=True)
     offset = 0
     while True:
         try:
@@ -923,7 +1059,7 @@ def run_bot():
                         safe_tg_request("sendMessage", {
                             "chat_id": chat_id,
                             "text": (
-                                "👋 Отправьте мне GIF, PNG/WEBP или целый <b>.ZIP-архив</b> с гифками — "
+                                "👋 Отправьте мне любые GIF (мелкие и крупные), MP4, PNG/WEBP или целый <b>.ZIP-архив</b> — "
                                 "я превращу их в плавные векторные <b>.TGS</b> стикеры с подавлением цветовых аберраций.\n\n"
                                 "⚙️ Текущие настройки (обводка по умолчанию выключена):"
                             ),
@@ -934,35 +1070,51 @@ def run_bot():
 
                     file_id = None
                     file_name = "sticker.gif"
+                    file_size = 0
                     is_zip = False
 
                     if "animation" in msg:
-                        file_id = msg["animation"]["file_id"]
-                        file_name = msg["animation"].get("file_name", "anim.gif")
+                        anim = msg["animation"]
+                        file_id = anim["file_id"]
+                        file_name = anim.get("file_name", "anim.mp4")
+                        file_size = anim.get("file_size", 0)
                     elif "document" in msg:
                         doc = msg["document"]
                         mime = doc.get("mime_type", "")
                         fname = doc.get("file_name", "file")
+                        file_size = doc.get("file_size", 0)
                         if fname.lower().endswith(".zip") or "zip" in mime:
                             file_id = doc["file_id"]
                             file_name = fname
                             is_zip = True
-                        elif mime.startswith("image/") or mime == "video/mp4" or fname.lower().endswith((".gif", ".png", ".webp", ".jpg", ".jpeg")):
+                        elif (
+                            mime.startswith("image/")
+                            or mime.startswith("video/")
+                            or fname.lower().endswith((".gif", ".png", ".webp", ".jpg", ".jpeg", ".mp4", ".webm", ".mov"))
+                        ):
                             file_id = doc["file_id"]
                             file_name = fname
+                    elif "video" in msg:
+                        vid = msg["video"]
+                        file_id = vid["file_id"]
+                        file_name = vid.get("file_name", "video.mp4")
+                        file_size = vid.get("file_size", 0)
                     elif "photo" in msg:
-                        file_id = msg["photo"][-1]["file_id"]
+                        ph = msg["photo"][-1]
+                        file_id = ph["file_id"]
                         file_name = "photo.png"
+                        file_size = ph.get("file_size", 0)
                     elif "sticker" in msg:
                         stk = msg["sticker"]
                         if not stk.get("is_animated") and not stk.get("is_video"):
                             file_id = stk["file_id"]
                             file_name = "sticker.webp"
+                            file_size = stk.get("file_size", 0)
 
                     if file_id:
                         threading.Thread(
                             target=handle_incoming_file,
-                            args=(chat_id, uid, file_id, file_name, is_zip),
+                            args=(chat_id, uid, file_id, file_name, is_zip, file_size),
                             daemon=True
                         ).start()
 
@@ -1010,7 +1162,7 @@ def run_bot():
 
         except Exception as e:
             err_str = str(e)
-            print("Loop error:", err_str)
+            print("Loop error:", err_str, flush=True)
             if "409" in err_str:
                 time.sleep(10)
             else:
