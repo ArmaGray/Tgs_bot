@@ -263,7 +263,7 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
 
     return result
 
-def build_global_palette(frames_grids, max_colors=14, min_dist_sq=550, min_freq_ratio=0.001):
+def build_global_palette(frames_grids, max_colors=16, min_dist_sq=550, min_freq_ratio=0.001):
     color_counts = {}
     for grid in frames_grids:
         for row in grid:
@@ -486,80 +486,41 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
 
     return polygons
 
-def get_dominant_fill_color(mapped_grid, palette):
-    counts = {}
-    for row in mapped_grid:
-        for col in row:
-            if col is not None:
-                counts[col] = counts.get(col, 0) + 1
-    if not counts:
-        return palette[0]
-    return max(counts.items(), key=lambda x: x[1])[0]
-
-def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False, base_underlay=False):
+def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False, seal_seams=False):
     shapes = []
 
-    sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
-    sil_polys = None
-    if outline or base_underlay:
+    # Внешняя обводка (только если включена пользователем)
+    if outline:
+        sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
         sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode)
-
-    # 1. Внешняя обводка (только если включена пользователем)
-    if outline and sil_polys:
-        stroke_w = round(max(cell_w, cell_h) * 0.55, 1)
-        g_items = []
-        for poly, in_t, out_t in sil_polys:
+        if sil_polys:
+            stroke_w = round(max(cell_w, cell_h) * 0.55, 1)
+            g_items = []
+            for poly, in_t, out_t in sil_polys:
+                g_items.append({
+                    "ty": "sh",
+                    "ks": {"a": 0, "k": {"c": True, "v": poly, "i": in_t, "o": out_t}}
+                })
             g_items.append({
-                "ty": "sh",
-                "ks": {"a": 0, "k": {"c": True, "v": poly, "i": in_t, "o": out_t}}
+                "ty": "st",
+                "c": {"a": 0, "k": [0.08, 0.08, 0.1, 1]},
+                "o": {"a": 0, "k": 100},
+                "w": {"a": 0, "k": stroke_w},
+                "lc": 2,
+                "lj": 2
             })
-        g_items.append({
-            "ty": "st",
-            "c": {"a": 0, "k": [0.08, 0.08, 0.1, 1]},
-            "o": {"a": 0, "k": 100},
-            "w": {"a": 0, "k": stroke_w},
-            "lc": 2,
-            "lj": 2
-        })
-        g_items.append({
-            "ty": "tr",
-            "p": {"a": 0, "k": [0, 0]},
-            "a": {"a": 0, "k": [0, 0]},
-            "s": {"a": 0, "k": [100, 100]},
-            "r": {"a": 0, "k": 0},
-            "o": {"a": 0, "k": 100}
-        })
-        shapes.append({"ty": "gr", "it": g_items})
-
-    # 2. Сплошная базовая заливка силуэта (только заливка, БЕЗ толстой обводки поверх деталей)
-    if base_underlay and sil_polys:
-        dom_col = get_dominant_fill_color(mapped_grid, palette)
-        dr, dg, db = dom_col
-        g_items = []
-        for poly, in_t, out_t in sil_polys:
             g_items.append({
-                "ty": "sh",
-                "ks": {"a": 0, "k": {"c": True, "v": poly, "i": in_t, "o": out_t}}
+                "ty": "tr",
+                "p": {"a": 0, "k": [0, 0]},
+                "a": {"a": 0, "k": [0, 0]},
+                "s": {"a": 0, "k": [100, 100]},
+                "r": {"a": 0, "k": 0},
+                "o": {"a": 0, "k": 100}
             })
-        g_items.append({
-            "ty": "fl",
-            "c": {"a": 0, "k": [round(dr / 255.0, 3), round(dg / 255.0, 3), round(db / 255.0, 3), 1]},
-            "o": {"a": 0, "k": 100},
-            "r": 1
-        })
-        g_items.append({
-            "ty": "tr",
-            "p": {"a": 0, "k": [0, 0]},
-            "a": {"a": 0, "k": [0, 0]},
-            "s": {"a": 0, "k": [100, 100]},
-            "r": {"a": 0, "k": 0},
-            "o": {"a": 0, "k": 100}
-        })
-        shapes.append({"ty": "gr", "it": g_items})
+            shapes.append({"ty": "gr", "it": g_items})
 
-    # 3. Цветовые слои поверх подложки.
-    # ВНИМАНИЕ: в Lottie/TGS массив "it" рендерится снизу вверх!
-    # Поэтому сначала кладём самую большую по площади цветовою заливку, а мелкие детали (глаза, контуры, руки) — ПОСЛЕДНИМИ, чтобы они были ПОВЕРХ!
+    # Без сплошной подложки base_underlay, которая заливала весь силуэт одним цветом!
+    # Сортируем цвета по площади: сначала самые крупные (тело/фон персонажа), в самом конце — мелкие детали (глаза, рот, контуры, руки).
     color_areas = []
     for col in palette:
         cnt = 0
@@ -570,11 +531,13 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
         if cnt > 0:
             color_areas.append((cnt, col))
 
-    # Сортируем от самого крупного пятна к самым мелким деталям
     color_areas.sort(key=lambda item: item[0], reverse=True)
 
-    # Тончайший микро-нахлёст 0.5 px (в координатах 512x512 это меньше 0.1% экрана!) — убирает щели и не раздувает детали
-    seam_stroke_w = 0.5 if base_underlay else 0.0
+    # В Lottie порядок отрисовки внутри массива shapes идёт с КОНЦА в НАЧАЛО (элемент [0] рисуется самым последним — поверх всех).
+    # Поэтому разворачиваем список: мелкие детали идут первыми в списке (оказываются сверху), а крупные базовые цвета — последними (внизу)!
+    color_areas.reverse()
+
+    seam_stroke_w = 0.65 if seal_seams else 0.0
 
     for _, col in color_areas:
         mask = [[1 if mapped_grid[y][x] == col else 0 for x in range(gw)] for y in range(gh)]
@@ -907,7 +870,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
         shapes = build_frame_shapes(
             mgrid, palette, gw, gh, cell_size, cell_size, off_x, off_y,
-            smooth_mode=smooth_mode, outline=outline, base_underlay=hd
+            smooth_mode=smooth_mode, outline=outline, seal_seams=hd
         )
 
         layers.append({
@@ -1238,7 +1201,6 @@ def handle_incoming_file(chat_id, uid, file_id, file_name, is_zip, file_size=0):
 # 9. ОСНОВНОЙ ЦИКЛ ПОЛЛИНГА
 # ==========================================
 def extract_media_from_message(msg):
-    """Универсальный поиск GIF / видео / документа / картинки в сообщении (включая пересланные)."""
     file_id = None
     file_name = "sticker.gif"
     file_size = 0
