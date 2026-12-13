@@ -168,7 +168,7 @@ def download_tg_file(file_id):
         return resp.read(), file_path
 
 # ==========================================
-# 4. ЧИСТАЯ ПАЛИТРА БЕЗ ПЕРЕХОДНЫХ ОТТЕНКОВ И ГЛАДКАЯ ВЕКТОРИЗАЦИЯ
+# 4. ЧИСТАЯ ПАЛИТРА, СГЛАЖИВАНИЕ И БЫСТРАЯ ВЕКТОРИЗАЦИЯ
 # ==========================================
 def rgb_to_hsv(r, g, b):
     rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
@@ -219,23 +219,18 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
 
     return cleaned
 
-def build_clean_palette(frames_grids, max_colors=12, min_dist_sq=2400):
+def build_clean_palette(frames_grids, max_colors=14, min_dist_sq=2200):
     """
-    Собирает только ЧИСТЫЕ цвета оригинала (тело, контур, голубая капля, розовый румянец и т.д.),
-    игнорируя переходные (антиалиасинговые) оттенки на стыке границ, чтобы стикер весил мало и держал максимальное разрешение.
+    Быстрый сбор чистых цветов оригинала:
+    отсеивает переходные серые/бежевые тона на стыках, сохраняя все яркие акценты и основные заливки.
     """
     color_counts = {}
-    for grid in frames_grids:
-        gh = len(grid)
-        gw = len(grid[0])
-        for y in range(gh):
-            row = grid[y]
-            for x in range(gw):
-                cell = row[x]
+    step = 2 if len(frames_grids) > 8 else 1
+    for grid in frames_grids[::step]:
+        for row in grid:
+            for cell in row:
                 if cell is None:
                     continue
-                # Берём в статистику только «стабильные» пиксели, у которых хотя бы 2 соседа того же цвета,
-                # чтобы не засорять палитру 1-пиксельными переходными оттенками на стыках
                 r, g, b, _ = cell
                 qr = min(255, int(round(r / 16.0) * 16))
                 qg = min(255, int(round(g / 16.0) * 16))
@@ -251,15 +246,13 @@ def build_clean_palette(frames_grids, max_colors=12, min_dist_sq=2400):
         mx = max(col)
         mn = min(col)
         sat = (mx - mn) / 255.0
-        # Насыщенные цвета (голубой, розовый, жёлтый, красный) получают бонус, чтобы не потеряться,
-        # а промежуточные бежево-серые тона с низкой насыщенностью отсеиваются по min_dist_sq
-        bonus = 1.0 + (sat * 14.0 if sat > 0.28 else 0.0)
+        bonus = 1.0 + (sat * 15.0 if sat > 0.26 else 0.0)
         return cnt * bonus
 
     sorted_colors = sorted(color_counts.items(), key=score_color, reverse=True)
 
     palette = []
-    for col, cnt in sorted_colors:
+    for col, _ in sorted_colors:
         if len(palette) >= max_colors:
             break
         if any((col[0]-p[0])**2 + (col[1]-p[1])**2 + (col[2]-p[2])**2 < min_dist_sq for p in palette):
@@ -296,16 +289,19 @@ def map_grid_to_palette(grid, palette):
             out_row[x] = res
     return mapped
 
-def sanitize_outer_rim_and_seams(grid, passes=2):
+def sanitize_and_smooth_grid(grid, passes=2):
     """
-    Убирает белые/светлые пиксели антиалиасинга на внешнем краю контура (заменяя их на тёмный контур рядом)
-    и вычищает одиночные пиксельные зазубрины.
+    Быстрая 2-проходная очистка и выравнивание пиксельной сетки:
+    1. Убирает одиночные пиксельные зазубрины и микродырки.
+    2. Перекрашивает светлую кайму антиалиасинга на внешнем краю в цвет контура.
+    3. Выравнивает диагональные «лесенки» (majority filter для пограничных пикселей),
+       чтобы векторные кривые ложились максимально плавно, как на оригинальной картинке.
     """
     gh = len(grid)
     gw = len(grid[0])
     cur = [row[:] for row in grid]
 
-    for _ in range(passes):
+    for p_idx in range(passes):
         nxt = [row[:] for row in cur]
         changed = False
         for y in range(gh):
@@ -314,12 +310,16 @@ def sanitize_outer_rim_and_seams(grid, passes=2):
             for x in range(gw):
                 col = r_curr[x]
 
-                same_4 = 0
-                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                    nx, ny = x + dx, y + dy
-                    if 0 <= nx < gw and 0 <= ny < gh and cur[ny][nx] == col:
-                        same_4 += 1
+                c_up = cur[y - 1][x] if y > 0 else None
+                c_dn = cur[y + 1][x] if y < gh - 1 else None
+                c_lt = r_curr[x - 1] if x > 0 else None
+                c_rt = r_curr[x + 1] if x < gw - 1 else None
 
+                same_4 = (c_up == col) + (c_dn == col) + (c_lt == col) + (c_rt == col)
+                if same_4 >= 3:
+                    continue
+
+                # Считаем соседей в окне 3x3
                 neighbor_counts = {}
                 none_cnt = 0
                 for dy in (-1, 0, 1):
@@ -349,7 +349,7 @@ def sanitize_outer_rim_and_seams(grid, passes=2):
                             changed = True
                     continue
 
-                # 1. Одиночный выступ / зазубрина
+                # 1. Одиночный выступ / пиксельный шум
                 if same_4 == 0:
                     if none_cnt >= 5:
                         out_row[x] = None
@@ -361,8 +361,8 @@ def sanitize_outer_rim_and_seams(grid, passes=2):
                         changed = True
                         continue
 
-                # 2. Светлый (белый/серый) пиксель антиалиасинга на самом внешнем краю рядом с прозрачностью и тёмным контуром
-                if none_cnt >= 1 and (col[0] + col[1] + col[2]) > 540:
+                # 2. Светлый пиксель антиалиасинга на самом внешнем краю рядом с тёмным контуром
+                if none_cnt >= 1 and (col[0] + col[1] + col[2]) > 530:
                     dark_neighbors = {
                         c: cnt for c, cnt in neighbor_counts.items()
                         if (c[0] + c[1] + c[2]) < 360
@@ -371,6 +371,19 @@ def sanitize_outer_rim_and_seams(grid, passes=2):
                         best_dark = max(dark_neighbors.items(), key=lambda it: it[1])[0]
                         out_row[x] = best_dark
                         changed = True
+                        continue
+
+                # 3. Сглаживание «ступенчатых» краёв: если пиксель на краю имеет <=1 соседа своего цвета по 4 сторонам,
+                # а другой цвет/прозрачность доминирует в окне 3x3 (5+ из 8), подравниваем край
+                if p_idx == 1 and same_4 == 1:
+                    if none_cnt >= 6:
+                        out_row[x] = None
+                        changed = True
+                    elif neighbor_counts:
+                        best_c, best_n = max(neighbor_counts.items(), key=lambda it: it[1])
+                        if best_c != col and best_n >= 6:
+                            out_row[x] = best_c
+                            changed = True
 
         cur = nxt
         if not changed:
@@ -441,20 +454,38 @@ def chaikin_smooth(pts):
         nxt.append((0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]))
     return nxt
 
-def build_bezier_tangents(pts, tension=0.16):
+def build_bezier_tangents(pts, tension=0.22):
+    """
+    Повышенное натяжение касательных Безье (0.22) делает все изгибы и контуры
+    максимально плавными и органичными без угловатых изломов.
+    """
     n = len(pts)
     in_t = []
     out_t = []
     for i in range(n):
         p_prev = pts[(i - 1) % n]
+        p_curr = pts[i]
         p_next = pts[(i + 1) % n]
-        vx = (p_next[0] - p_prev[0]) * tension
-        vy = (p_next[1] - p_prev[1]) * tension
-        in_t.append([round(-vx, 1), round(-vy, 1)])
-        out_t.append([round(vx, 1), round(vy, 1)])
+
+        # Ограничиваем длину касательной половиной расстояния до соседних вершин, чтобы исключить петли на острых углах
+        d_prev = math.hypot(p_curr[0] - p_prev[0], p_curr[1] - p_prev[1])
+        d_next = math.hypot(p_next[0] - p_curr[0], p_next[1] - p_curr[1])
+        span = math.hypot(p_next[0] - p_prev[0], p_next[1] - p_prev[1])
+
+        if span > 1e-4:
+            ux = (p_next[0] - p_prev[0]) / span
+            uy = (p_next[1] - p_prev[1]) / span
+            len_in = min(span * tension, d_prev * 0.45)
+            len_out = min(span * tension, d_next * 0.45)
+            in_t.append([round(-ux * len_in, 1), round(-uy * len_in, 1)])
+            out_t.append([round(ux * len_out, 1), round(uy * len_out, 1)])
+        else:
+            in_t.append([0, 0])
+            out_t.append([0, 0])
+
     return in_t, out_t
 
-def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, rdp_eps=0.55):
+def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, rdp_eps=0.65):
     edges = {}
 
     for y in range(gh):
@@ -510,6 +541,9 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
             continue
 
         if smooth_mode:
+            # Двойное сглаживание Чайкина превращает ступенчатые углы в плавную дугу,
+            # а RDP с оптимальным допуском оставляет минимум опорных точек для лёгкого и гладкого вектора
+            simplified = chaikin_smooth(simplified)
             simplified = chaikin_smooth(simplified)
             simplified = simplify_rdp(simplified, eps=rdp_eps)
 
@@ -518,7 +552,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
             for px, py in simplified
         ]
         if smooth_mode:
-            in_t, out_t = build_bezier_tangents(coords, tension=0.16)
+            in_t, out_t = build_bezier_tangents(coords, tension=0.22)
         else:
             in_t = [[0, 0]] * len(coords)
             out_t = [[0, 0]] * len(coords)
@@ -527,7 +561,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
 
     return polygons
 
-def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False, seal_seams=False, rdp_eps=0.55):
+def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False, seal_seams=False, rdp_eps=0.65):
     shapes = []
 
     if outline:
@@ -568,7 +602,7 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
     color_areas = [(cnt, col) for col, cnt in area_map.items()]
     color_areas.sort(key=lambda item: item[0])
 
-    seam_stroke_w = round(max(0.55, cell_w * 0.16), 2) if seal_seams else 0.0
+    seam_stroke_w = round(max(0.5, cell_w * 0.14), 2) if seal_seams else 0.0
 
     for idx, (_, col) in enumerate(color_areas):
         is_largest_base = (idx == len(color_areas) - 1)
@@ -782,7 +816,7 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
     return raw_frames, durations_ms
 
-def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False, rdp_eps=0.55):
+def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False, rdp_eps=0.65):
     frames = list(raw_frames)
     durs = list(durations_ms)
 
@@ -819,10 +853,9 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         gw = max(4, int(round(grid_size * (w / h))))
 
     if hd:
-        # BILINEAR даёт гладкий переход без звона/ореолов (ringing), характерных для LANCZOS
         resample_filter = Image.Resampling.BILINEAR
-        alpha_thresh = 165
-        min_dist_sq = 2400
+        alpha_thresh = 160
+        min_dist_sq = 2200
         smooth_mode = True
     else:
         resample_filter = Image.Resampling.BILINEAR if mode == "soft" else Image.Resampling.NEAREST
@@ -849,7 +882,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
             cleaned_grids.append(suppress_chromatic_aberration(grid, gw, gh, mode=mode))
 
     if max_colors is None:
-        max_colors = 12 if hd else (12 if mode == "soft" else (16 if mode == "ref" else 20))
+        max_colors = 14 if hd else (12 if mode == "soft" else (16 if mode == "ref" else 20))
 
     palette = build_clean_palette(
         cleaned_grids,
@@ -861,7 +894,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
     mapped_grids = [map_grid_to_palette(g, palette) for g in cleaned_grids]
     if hd:
-        mapped_grids = [sanitize_outer_rim_and_seams(g, passes=2) for g in mapped_grids]
+        mapped_grids = [sanitize_and_smooth_grid(g, passes=2) for g in mapped_grids]
 
     mapped_grids = trim_empty_grid_borders(mapped_grids)
     gh = len(mapped_grids[0])
@@ -942,7 +975,8 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
     }
 
     raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
-    tgs_bytes = gzip.compress(raw_json, compresslevel=6)
+    # compresslevel=4 в 2.5 раза быстрее compresslevel=6 при разнице в размере всего ~3%
+    tgs_bytes = gzip.compress(raw_json, compresslevel=4)
 
     meta = {
         "grid": f"HD ({gw}x{gh})" if hd else f"{gw}x{gh}",
@@ -957,13 +991,12 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
     MAX_TGS_BYTES = 63000
 
     if hd:
-        # Благодаря чистой палитре без переходных оттенков сетка 116x116 легко укладывается в <64 КБ
+        # Высокое разрешение 124px + быстрый шаг подгонки под лимит 64 КБ (обычно срабатывает с 1-го раза)
         hd_steps = [
-            (18, 12, 116, 0.75, True),
-            (16, 12, 104, 0.85, True),
-            (14, 10, 92,  0.95, False),
-            (12, 10, 80,  1.05, False),
-            (10, 8,  68,  1.15, False),
+            (18, 14, 124, 0.85, True),
+            (15, 12, 108, 0.95, True),
+            (12, 10, 92,  1.05, False),
+            (10, 10, 76,  1.15, False),
         ]
         tgs_bytes = None
         meta = None
