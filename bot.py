@@ -803,7 +803,6 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
 
     if hd:
-        # Автоподбор высокого разрешения и плавное сжатие, чтобы уложиться в лимит Telegram 64 КБ
         w0, h0 = raw_frames[0].size
         orig_max = max(w0, h0) if (w0 and h0) else 96
         start_g = min(112, max(48, orig_max))
@@ -831,12 +830,10 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
                 break
         return tgs_bytes, meta
 
-    # Стандартный проход для пиксельных сеток
     tgs_bytes, meta = _render_tgs_from_raw(
         raw_frames, durations_ms, grid_size=grid_size, mode=mode, outline=outline, max_frames=24, hd=False
     )
 
-    # Если крупный файл превысил строгий лимит Telegram в 64 КБ — плавно ужимаем кадры/цвета
     if len(tgs_bytes) > 63500:
         fallback_steps = [
             (18, 12, grid_size, False),
@@ -953,10 +950,11 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
                     pass
 
     if not converted_files:
+        err_preview = "; ".join(errors[:5])
         safe_tg_request("editMessageText", {
             "chat_id": chat_id,
             "message_id": status_mid,
-            "text": f"❌ Не удалось конвертировать ни один файл.\nОшибки: {'; '.join(errors[:5])}"
+            "text": f"❌ Не удалось конвертировать ни один файл.\nОшибки: {err_preview}"
         })
         return
 
@@ -977,9 +975,10 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
     out_zip_name = f"{os.path.splitext(zip_filename)[0]}_tgs.zip"
 
     mode_label = "HD TGS (гладкий)" if state.get("hd", True) else f"Сетка {state['grid']}x{state['grid']}"
+    out_label = "ВКЛ" if state["outline"] else "ВЫКЛ"
     caption = (
         f"✅ Готово! Сконвертировано: {len(converted_files)} из {len(entries)} файлов.\n"
-        f"📐 Режим: {mode_label} | Обводка: {'ВКЛ' if state['outline'] else 'ВЫКЛ'}"
+        f"📐 Режим: {mode_label} | Обводка: {out_label}"
     )
     if errors:
         caption += f"\n⚠️ Пропущено с ошибкой: {len(errors)}"
@@ -1106,15 +1105,14 @@ def run_bot():
                     text = msg.get("text", "")
 
                     if text.startswith("/start"):
+                        start_text = (
+                            "👋 Отправьте мне любые GIF (мелкие и крупные), MP4, PNG/WEBP или целый <b>.ZIP-архив</b> — "
+                            "я превращу их в плавные векторные <b>.TGS</b> стикеры.\n\n"
+                            "✨ По умолчанию включён <b>HD TGS</b> (гладкий вектор без пикселизации). При необходимости можно переключить на пиксельную сетку ниже:"
+                        )
                         safe_tg_request("sendMessage", {
                             "chat_id": chat_id,
-                            "text": (
-                                "👋 Отправьте мне любые GIF (мелкие и крупные), MP4, PNG/WEBP или целый <b>.ZIP-архив</b> — "
-                                "я превращу их в плавные векторные <b>.TGS</b> стикеры.
-
-"
-                                "✨ По умолчанию включён <b>HD TGS</b> (гладкий вектор без пикселизации). При необходимости можно переключить на пиксельную сетку ниже:"
-                            ),
+                            "text": start_text,
                             "parse_mode": "HTML",
                             "reply_markup": build_settings_keyboard(state)
                         })
