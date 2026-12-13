@@ -263,7 +263,7 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
 
     return result
 
-def build_global_palette(frames_grids, max_colors=12, min_dist_sq=900):
+def build_global_palette(frames_grids, max_colors=12, min_dist_sq=900, min_freq_ratio=0.002):
     color_counts = {}
     for grid in frames_grids:
         for row in grid:
@@ -271,9 +271,9 @@ def build_global_palette(frames_grids, max_colors=12, min_dist_sq=900):
                 if cell is None:
                     continue
                 r, g, b, _ = cell
-                qr = min(255, int(round(r / 16.0) * 16))
-                qg = min(255, int(round(g / 16.0) * 16))
-                qb = min(255, int(round(b / 16.0) * 16))
+                qr = min(255, int(round(r / 12.0) * 12))
+                qg = min(255, int(round(g / 12.0) * 12))
+                qb = min(255, int(round(b / 12.0) * 12))
                 key = (qr, qg, qb)
                 color_counts[key] = color_counts.get(key, 0) + 1
 
@@ -281,14 +281,14 @@ def build_global_palette(frames_grids, max_colors=12, min_dist_sq=900):
         return []
 
     total_px = sum(color_counts.values())
-    min_freq = max(1, int(total_px * 0.002))
+    min_freq = max(1, int(total_px * min_freq_ratio))
     sorted_colors = sorted(color_counts.items(), key=lambda x: x[1], reverse=True)
 
     palette = []
     for col, cnt in sorted_colors:
         if len(palette) >= max_colors:
             break
-        if cnt < min_freq and len(palette) >= 3:
+        if cnt < min_freq and len(palette) >= 4:
             continue
         if any((col[0]-p[0])**2 + (col[1]-p[1])**2 + (col[2]-p[2])**2 < min_dist_sq for p in palette):
             continue
@@ -316,8 +316,8 @@ def map_grid_to_palette(grid, palette):
             mapped[y][x] = best
     return mapped
 
-def despeckle_grid(grid, min_neighbors=2):
-    """Удаляет одиночные 1-пиксельные островки, которые после сглаживания превращаются в 'кружочки'."""
+def despeckle_grid_gentle(grid):
+    """Удаляет только полностью изолированные 1-пиксельные точки (0 соседей того же цвета), сохраняя все тонкие детали."""
     gh = len(grid)
     gw = len(grid[0])
     cleaned = [row[:] for row in grid]
@@ -339,7 +339,7 @@ def despeckle_grid(grid, min_neighbors=2):
                             same_n += 1
                         elif nc is not None:
                             neighbor_cols[nc] = neighbor_cols.get(nc, 0) + 1
-            if same_n < min_neighbors and neighbor_cols:
+            if same_n == 0 and len(neighbor_cols) > 0:
                 best_col = max(neighbor_cols.items(), key=lambda item: item[1])[0]
                 cleaned[y][x] = best_col
     return cleaned
@@ -393,8 +393,8 @@ def simplify_rdp(pts, eps):
     res = part1[:-1] + part2[:-1]
     return res if len(res) >= 3 else pts
 
-def build_bezier_tangents(pts, tension=0.22):
-    """Генерирует плавные кубические кривые Безье (i/o касательные) вместо ломаных многоугольников."""
+def build_bezier_tangents(pts, tension=0.18):
+    """Генерирует аккуратные кривые Безье без излишнего втягивания углов внутрь."""
     n = len(pts)
     in_t = []
     out_t = []
@@ -408,7 +408,7 @@ def build_bezier_tangents(pts, tension=0.22):
         out_t.append([round(vx, 1), round(vy, 1)])
     return in_t, out_t
 
-def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False):
+def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, drop_tiny=False):
     edges = {}
 
     def add_edge(p1, p2):
@@ -449,8 +449,8 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
         if len(chain) < 4:
             continue
 
-        # В HD-режиме отбрасываем микро-пятна из 1-2 пикселей (периметр <= 6), чтобы не было "кружочков"
-        if smooth_mode and len(chain) <= 6:
+        # Не выбрасываем мелкие детали (глаза, блики), отсеиваем только одиночный 1-px шум при drop_tiny=True
+        if drop_tiny and len(chain) <= 4:
             continue
 
         simplified = []
@@ -468,7 +468,6 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
             continue
 
         if smooth_mode:
-            # 1 проход Чайкина + RDP-упрощение + плавные касательные Безье (максимум гладкости при минимуме веса!)
             if len(simplified) >= 4:
                 smoothed = []
                 m = len(simplified)
@@ -478,14 +477,14 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
                     smoothed.append((0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]))
                     smoothed.append((0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]))
                 simplified = smoothed
-            simplified = simplify_rdp(simplified, eps=0.45)
+            simplified = simplify_rdp(simplified, eps=0.35)
 
         coords = [
             [round(off_x + px * cell_w, 1), round(off_y + py * cell_h, 1)]
             for px, py in simplified
         ]
         if smooth_mode:
-            in_t, out_t = build_bezier_tangents(coords, tension=0.22)
+            in_t, out_t = build_bezier_tangents(coords, tension=0.18)
         else:
             in_t = [[0, 0]] * len(coords)
             out_t = [[0, 0]] * len(coords)
@@ -494,41 +493,84 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
 
     return polygons
 
-def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False):
+def get_dominant_fill_color(mapped_grid, palette):
+    """Находит основной (самый массовый) цвет персонажа для сплошной подложки под силуэтом."""
+    counts = {}
+    for row in mapped_grid:
+        for col in row:
+            if col is not None:
+                counts[col] = counts.get(col, 0) + 1
+    if not counts:
+        return palette[0]
+    return max(counts.items(), key=lambda x: x[1])[0]
+
+def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False, base_underlay=False):
     shapes = []
 
-    if outline:
-        sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
-        sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode)
-        if sil_polys:
-            stroke_w = round(max(cell_w, cell_h) * 0.55, 1)
-            g_items = []
-            for poly, in_t, out_t in sil_polys:
-                g_items.append({
-                    "ty": "sh",
-                    "ks": {"a": 0, "k": {"c": True, "v": poly, "i": in_t, "o": out_t}}
-                })
+    sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
+    sil_polys = None
+    if outline or base_underlay:
+        sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode, drop_tiny=False)
+
+    # 1. Внешняя обводка (если включена пользователем)
+    if outline and sil_polys:
+        stroke_w = round(max(cell_w, cell_h) * 0.55, 1)
+        g_items = []
+        for poly, in_t, out_t in sil_polys:
             g_items.append({
-                "ty": "st",
-                "c": {"a": 0, "k": [0.08, 0.08, 0.1, 1]},
-                "o": {"a": 0, "k": 100},
-                "w": {"a": 0, "k": stroke_w},
-                "lc": 2,
-                "lj": 2
+                "ty": "sh",
+                "ks": {"a": 0, "k": {"c": True, "v": poly, "i": in_t, "o": out_t}}
             })
+        g_items.append({
+            "ty": "st",
+            "c": {"a": 0, "k": [0.08, 0.08, 0.1, 1]},
+            "o": {"a": 0, "k": 100},
+            "w": {"a": 0, "k": stroke_w},
+            "lc": 2,
+            "lj": 2
+        })
+        g_items.append({
+            "ty": "tr",
+            "p": {"a": 0, "k": [0, 0]},
+            "a": {"a": 0, "k": [0, 0]},
+            "s": {"a": 0, "k": [100, 100]},
+            "r": {"a": 0, "k": 0},
+            "o": {"a": 0, "k": 100}
+        })
+        shapes.append({"ty": "gr", "it": g_items})
+
+    # 2. Сплошная базовая заливка всего силуэта (убирает любые щели и пустоты между сглаженными бляшками!)
+    if base_underlay and sil_polys:
+        dom_col = get_dominant_fill_color(mapped_grid, palette)
+        dr, dg, db = dom_col
+        g_items = []
+        for poly, in_t, out_t in sil_polys:
             g_items.append({
-                "ty": "tr",
-                "p": {"a": 0, "k": [0, 0]},
-                "a": {"a": 0, "k": [0, 0]},
-                "s": {"a": 0, "k": [100, 100]},
-                "r": {"a": 0, "k": 0},
-                "o": {"a": 0, "k": 100}
+                "ty": "sh",
+                "ks": {"a": 0, "k": {"c": True, "v": poly, "i": in_t, "o": out_t}}
             })
-            shapes.append({"ty": "gr", "it": g_items})
+        g_items.append({
+            "ty": "fl",
+            "c": {"a": 0, "k": [round(dr / 255.0, 3), round(dg / 255.0, 3), round(db / 255.0, 3), 1]},
+            "o": {"a": 0, "k": 100},
+            "r": 1
+        })
+        g_items.append({
+            "ty": "tr",
+            "p": {"a": 0, "k": [0, 0]},
+            "a": {"a": 0, "k": [0, 0]},
+            "s": {"a": 0, "k": [100, 100]},
+            "r": {"a": 0, "k": 0},
+            "o": {"a": 0, "k": 100}
+        })
+        shapes.append({"ty": "gr", "it": g_items})
+
+    # 3. Цветовые слои поверх подложки (с микро-нахлёстом 0.35 px в HD, чтобы стыки были 100% герметичными)
+    seam_stroke_w = round(max(0.35, min(cell_w, cell_h) * 0.14), 2) if base_underlay else 0.0
 
     for col in palette:
         mask = [[1 if mapped_grid[y][x] == col else 0 for x in range(gw)] for y in range(gh)]
-        polys = trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode)
+        polys = trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode, drop_tiny=False)
         if not polys:
             continue
 
@@ -540,9 +582,21 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
             })
 
         r, g, b = col
+        col_norm = [round(r / 255.0, 3), round(g / 255.0, 3), round(b / 255.0, 3), 1]
+
+        if seam_stroke_w > 0:
+            g_items.append({
+                "ty": "st",
+                "c": {"a": 0, "k": col_norm},
+                "o": {"a": 0, "k": 100},
+                "w": {"a": 0, "k": seam_stroke_w},
+                "lc": 2,
+                "lj": 2
+            })
+
         g_items.append({
             "ty": "fl",
-            "c": {"a": 0, "k": [round(r / 255.0, 3), round(g / 255.0, 3), round(b / 255.0, 3), 1]},
+            "c": {"a": 0, "k": col_norm},
             "o": {"a": 0, "k": 100},
             "r": 1
         })
@@ -758,27 +812,21 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         gw = max(4, int(round(grid_size * (w / h))))
 
     if hd:
-        resample_filter = Image.Resampling.BICUBIC
-        alpha_thresh = 110
-        min_dist_sq = 550
+        resample_filter = Image.Resampling.LANCZOS
+        alpha_thresh = 100
+        min_dist_sq = 320
+        min_freq_ratio = 0.0005
         smooth_mode = True
     else:
         resample_filter = Image.Resampling.BILINEAR if mode == "soft" else Image.Resampling.NEAREST
         alpha_thresh = 135 if mode == "sharp" else 115
         min_dist_sq = 900
+        min_freq_ratio = 0.002
         smooth_mode = (mode == "soft")
 
     cleaned_grids = []
     for fr in frames:
-        work_fr = fr
-        if hd:
-            # Лёгкий медианный фильтр перед сжатием убирает мелкий шум и объединяет цветовые пятна в единые плавные зоны
-            r_ch, g_ch, b_ch, a_ch = work_fr.split()
-            rgb_merged = Image.merge("RGB", (r_ch, g_ch, b_ch)).filter(ImageFilter.MedianFilter(size=3))
-            r_m, g_m, b_m = rgb_merged.split()
-            work_fr = Image.merge("RGBA", (r_m, g_m, b_m, a_ch))
-
-        small = work_fr.resize((gw, gh), resample_filter)
+        small = fr.resize((gw, gh), resample_filter)
         raw_bytes = small.tobytes()
         grid = [[None] * gw for _ in range(gh)]
         for y in range(gh):
@@ -795,17 +843,22 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
     if max_colors is None:
         if hd:
-            max_colors = 16
+            max_colors = 24
         else:
             max_colors = 10 if mode == "soft" else (14 if mode == "ref" else 18)
 
-    palette = build_global_palette(cleaned_grids, max_colors=max_colors, min_dist_sq=min_dist_sq)
+    palette = build_global_palette(
+        cleaned_grids,
+        max_colors=max_colors,
+        min_dist_sq=min_dist_sq,
+        min_freq_ratio=min_freq_ratio
+    )
     if not palette:
         raise ValueError("Не найдены непрозрачные пиксели")
 
     mapped_grids = [map_grid_to_palette(g, palette) for g in cleaned_grids]
     if hd:
-        mapped_grids = [despeckle_grid(g, min_neighbors=2) for g in mapped_grids]
+        mapped_grids = [despeckle_grid_gentle(g) for g in mapped_grids]
 
     mapped_grids = trim_empty_grid_borders(mapped_grids)
     gh = len(mapped_grids[0])
@@ -846,7 +899,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
         shapes = build_frame_shapes(
             mgrid, palette, gw, gh, cell_size, cell_size, off_x, off_y,
-            smooth_mode=smooth_mode, outline=outline
+            smooth_mode=smooth_mode, outline=outline, base_underlay=hd
         )
 
         layers.append({
@@ -900,19 +953,17 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
     MAX_TGS_BYTES = 63500
 
     if hd:
-        # RDP + кривые Безье весят в 4-5 раз меньше ломаных многоугольников,
-        # поэтому даже при 20-24 плавных кадрах и сетке 64-80 файл укладывается в 64 КБ!
         w0, h0 = raw_frames[0].size
-        orig_max = max(w0, h0) if (w0 and h0) else 80
+        orig_max = max(w0, h0) if (w0 and h0) else 84
         start_g = min(84, max(48, orig_max))
         hd_steps = [
-            (24, 16, start_g, True),
-            (22, 14, min(start_g, 72), True),
-            (20, 12, min(start_g, 64), True),
-            (18, 11, min(start_g, 56), False),
-            (16, 10, 48, False),
-            (14, 9, 42, False),
-            (12, 8, 36, False),
+            (24, 24, start_g, True),
+            (22, 22, min(start_g, 74), True),
+            (20, 20, min(start_g, 64), True),
+            (18, 18, min(start_g, 56), False),
+            (16, 16, 48, False),
+            (14, 15, 42, False),
+            (12, 14, 36, False),
         ]
         tgs_bytes = None
         meta = None
