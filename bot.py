@@ -84,6 +84,7 @@ def get_user_state(uid):
             "grid": 24,
             "mode": "ref",
             "outline": False,
+            "hd": True,
             "last_gif": None,
             "last_name": "sticker.gif"
         }
@@ -168,7 +169,7 @@ def download_tg_file(file_id):
         return resp.read(), file_path
 
 # ==========================================
-# 4. ПОДАВЛЕНИЕ ХРОМАТИЧЕСКИХ АБЕРРАЦИЙ И ВЕКТОРИЗАЦИЯ ПИКСЕЛЬ-АРТА
+# 4. ПОДАВЛЕНИЕ ХРОМАТИЧЕСКИХ АБЕРРАЦИЙ И ВЕКТОРИЗАЦИЯ
 # ==========================================
 def rgb_to_hsv(r, g, b):
     rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
@@ -262,7 +263,7 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
 
     return result
 
-def build_global_palette(frames_grids, max_colors=12):
+def build_global_palette(frames_grids, max_colors=12, min_dist_sq=900):
     color_counts = {}
     for grid in frames_grids:
         for row in grid:
@@ -280,7 +281,7 @@ def build_global_palette(frames_grids, max_colors=12):
         return []
 
     total_px = sum(color_counts.values())
-    min_freq = max(1, int(total_px * 0.0025))
+    min_freq = max(1, int(total_px * 0.0018))
     sorted_colors = sorted(color_counts.items(), key=lambda x: x[1], reverse=True)
 
     palette = []
@@ -289,7 +290,7 @@ def build_global_palette(frames_grids, max_colors=12):
             break
         if cnt < min_freq and len(palette) >= 3:
             continue
-        if any((col[0]-p[0])**2 + (col[1]-p[1])**2 + (col[2]-p[2])**2 < 900 for p in palette):
+        if any((col[0]-p[0])**2 + (col[1]-p[1])**2 + (col[2]-p[2])**2 < min_dist_sq for p in palette):
             continue
         palette.append(col)
 
@@ -315,7 +316,7 @@ def map_grid_to_palette(grid, palette):
             mapped[y][x] = best
     return mapped
 
-def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=False):
+def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_passes=0):
     edges = {}
 
     def add_edge(p1, p2):
@@ -350,7 +351,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=Fals
                 break
             chain.append(nxt)
             curr = nxt
-            if len(chain) > 10000:
+            if len(chain) > 25000:
                 break
 
         if len(chain) < 4:
@@ -370,14 +371,16 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=Fals
         if len(simplified) < 3:
             continue
 
-        if smooth and len(simplified) >= 4:
+        for _ in range(smooth_passes):
+            if len(simplified) < 4 or len(simplified) > 360:
+                break
             smoothed = []
             m = len(simplified)
             for i in range(m):
                 p0 = simplified[i]
                 p1 = simplified[(i + 1) % m]
-                smoothed.append((0.78 * p0[0] + 0.22 * p1[0], 0.78 * p0[1] + 0.22 * p1[1]))
-                smoothed.append((0.22 * p0[0] + 0.78 * p1[0], 0.22 * p0[1] + 0.78 * p1[1]))
+                smoothed.append((0.76 * p0[0] + 0.24 * p1[0], 0.76 * p0[1] + 0.24 * p1[1]))
+                smoothed.append((0.24 * p0[0] + 0.76 * p1[0], 0.24 * p0[1] + 0.76 * p1[1]))
             simplified = smoothed
 
         coords = [
@@ -388,12 +391,12 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=Fals
 
     return polygons
 
-def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth=False, outline=False):
+def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_passes=0, outline=False):
     shapes = []
 
     if outline:
         sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
-        sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=smooth)
+        sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_passes=smooth_passes)
         if sil_polys:
             stroke_w = round(max(cell_w, cell_h) * 0.55, 2)
             g_items = []
@@ -423,7 +426,7 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
 
     for col in palette:
         mask = [[1 if mapped_grid[y][x] == col else 0 for x in range(gw)] for y in range(gh)]
-        polys = trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth=smooth)
+        polys = trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_passes=smooth_passes)
         if not polys:
             continue
 
@@ -586,7 +589,6 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
     except Exception:
         pass
 
-    # Fallback для MP4/WEBM (когда Telegram сжал крупный GIF в видео)
     if not HAS_IMAGEIO:
         raise ValueError(
             "Telegram сжал крупный GIF в видео (MP4). Добавьте 'imageio[ffmpeg]' в requirements.txt на Render."
@@ -633,7 +635,7 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
     return raw_frames, durations_ms
 
-def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None):
+def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False):
     frames = list(raw_frames)
     durs = list(durations_ms)
 
@@ -648,14 +650,12 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         frames = sampled_frames
         durs = sampled_durs
 
-    # Если у исходника нет прозрачности, но есть однотонный фон по углам — аккуратно убираем его
     alpha_extrema = frames[0].getchannel("A").getextrema()
     if alpha_extrema == (255, 255):
         bg_col = detect_solid_bg_color(frames[0])
         if bg_col is not None:
             frames = strip_solid_background(frames, bg_col)
 
-    # 1. Жёсткая обрезка пустых полей по краям с учётом всей траектории движения по всем кадрам
     union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=45)
     if union_bbox:
         frames = [fr.crop(union_bbox) for fr in frames]
@@ -671,14 +671,22 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         gh = grid_size
         gw = max(4, int(round(grid_size * (w / h))))
 
-    resample_filter = Image.Resampling.BILINEAR if mode == "soft" else Image.Resampling.NEAREST
+    if hd:
+        resample_filter = Image.Resampling.LANCZOS
+        alpha_thresh = 100
+        min_dist_sq = 320
+        smooth_passes = 2
+    else:
+        resample_filter = Image.Resampling.BILINEAR if mode == "soft" else Image.Resampling.NEAREST
+        alpha_thresh = 135 if mode == "sharp" else 115
+        min_dist_sq = 900
+        smooth_passes = 1 if mode == "soft" else 0
 
     cleaned_grids = []
     for fr in frames:
         small = fr.resize((gw, gh), resample_filter)
         raw_bytes = small.tobytes()
         grid = [[None] * gw for _ in range(gh)]
-        alpha_thresh = 135 if mode == "sharp" else 115
         for y in range(gh):
             row_off = y * gw * 4
             for x in range(gw):
@@ -686,24 +694,27 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
                 a = raw_bytes[p_off + 3]
                 if a >= alpha_thresh:
                     grid[y][x] = (raw_bytes[p_off], raw_bytes[p_off + 1], raw_bytes[p_off + 2], a)
-        cleaned = suppress_chromatic_aberration(grid, gw, gh, mode=mode)
-        cleaned_grids.append(cleaned)
+        if hd:
+            cleaned_grids.append(grid)
+        else:
+            cleaned_grids.append(suppress_chromatic_aberration(grid, gw, gh, mode=mode))
 
     if max_colors is None:
-        max_colors = 10 if mode == "soft" else (14 if mode == "ref" else 18)
+        if hd:
+            max_colors = 26
+        else:
+            max_colors = 10 if mode == "soft" else (14 if mode == "ref" else 18)
 
-    palette = build_global_palette(cleaned_grids, max_colors=max_colors)
+    palette = build_global_palette(cleaned_grids, max_colors=max_colors, min_dist_sq=min_dist_sq)
     if not palette:
         raise ValueError("Не найдены непрозрачные пиксели")
 
     mapped_grids = [map_grid_to_palette(g, palette) for g in cleaned_grids]
 
-    # 2. Финальная зачистка пустых рядов/колонок пиксельной сетки по всем кадрам движения
     mapped_grids = trim_empty_grid_borders(mapped_grids)
     gh = len(mapped_grids[0])
     gw = len(mapped_grids[0][0])
 
-    # 3. Максимальный размер в рамках 512x512 без выхода за края (с учётом толщины обводки, если включена)
     stroke_pad = (512.0 / max(gw, gh)) * 0.6 if outline else 0.0
     target_box = 512.0 - stroke_pad
     cell_size = min(target_box / gw, target_box / gh)
@@ -721,7 +732,6 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         total_sec = sum(durs) / 1000.0
 
     total_frames = max(1, int(round(total_sec * fps)))
-    smooth_flag = (mode == "soft")
 
     layers = []
     curr_f = 0
@@ -740,7 +750,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
         shapes = build_frame_shapes(
             mgrid, palette, gw, gh, cell_size, cell_size, off_x, off_y,
-            smooth=smooth_flag, outline=outline
+            smooth_passes=smooth_passes, outline=outline
         )
 
         layers.append({
@@ -782,19 +792,48 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
     tgs_bytes = gzip.compress(raw_json, compresslevel=9)
 
     meta = {
-        "grid": f"{gw}x{gh}",
+        "grid": "HD TGS" if hd else f"{gw}x{gh}",
         "frames": num_f,
         "sec": round(total_frames / fps, 1),
         "kb": round(len(tgs_bytes) / 1024.0, 1)
     }
     return tgs_bytes, meta
 
-def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif"):
+def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
 
-    # Стандартный проход (не трогает мелкие гифки 1-3 КБ — они проходят с первого раза)
+    if hd:
+        # Автоподбор высокого разрешения и плавное сжатие, чтобы уложиться в лимит Telegram 64 КБ
+        w0, h0 = raw_frames[0].size
+        orig_max = max(w0, h0) if (w0 and h0) else 96
+        start_g = min(112, max(48, orig_max))
+        hd_steps = [
+            (28, 26, start_g, True),
+            (24, 22, min(start_g, 84), True),
+            (20, 18, min(start_g, 68), True),
+            (16, 16, min(start_g, 56), True),
+            (14, 14, 48, False),
+            (10, 12, 40, False),
+        ]
+        tgs_bytes = None
+        meta = None
+        for mf, mc, gs, keep_out in hd_steps:
+            tgs_bytes, meta = _render_tgs_from_raw(
+                raw_frames, durations_ms,
+                grid_size=gs,
+                mode=mode,
+                outline=(outline and keep_out),
+                max_frames=mf,
+                max_colors=mc,
+                hd=True
+            )
+            if len(tgs_bytes) <= 63500:
+                break
+        return tgs_bytes, meta
+
+    # Стандартный проход для пиксельных сеток
     tgs_bytes, meta = _render_tgs_from_raw(
-        raw_frames, durations_ms, grid_size=grid_size, mode=mode, outline=outline, max_frames=24
+        raw_frames, durations_ms, grid_size=grid_size, mode=mode, outline=outline, max_frames=24, hd=False
     )
 
     # Если крупный файл превысил строгий лимит Telegram в 64 КБ — плавно ужимаем кадры/цвета
@@ -812,7 +851,8 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
                 mode=("ref" if mode == "soft" else mode),
                 outline=(outline and sm_out),
                 max_frames=mf,
-                max_colors=mc
+                max_colors=mc,
+                hd=False
             )
             if len(tgs_bytes) <= 63500:
                 break
@@ -826,17 +866,24 @@ def build_settings_keyboard(state):
     g = state["grid"]
     m = state["mode"]
     out = state["outline"]
+    hd = state.get("hd", True)
 
+    row_hd = [
+        {
+            "text": "✅ ✨ HD TGS (гладкий вектор)" if hd else "✨ HD TGS (без пикселизации)",
+            "callback_data": f"cfg:hd:{0 if hd else 1}"
+        }
+    ]
     row_grid = [
-        {"text": f"{'✅ ' if g == 20 else ''}20x20", "callback_data": "cfg:grid:20"},
-        {"text": f"{'✅ ' if g == 24 else ''}24x24", "callback_data": "cfg:grid:24"},
-        {"text": f"{'✅ ' if g == 28 else ''}28x28", "callback_data": "cfg:grid:28"},
-        {"text": f"{'✅ ' if g == 32 else ''}32x32", "callback_data": "cfg:grid:32"},
+        {"text": f"{'✅ ' if (not hd and g == 20) else ''}20x20", "callback_data": "cfg:grid:20"},
+        {"text": f"{'✅ ' if (not hd and g == 24) else ''}24x24", "callback_data": "cfg:grid:24"},
+        {"text": f"{'✅ ' if (not hd and g == 28) else ''}28x28", "callback_data": "cfg:grid:28"},
+        {"text": f"{'✅ ' if (not hd and g == 32) else ''}32x32", "callback_data": "cfg:grid:32"},
     ]
     row_mode = [
-        {"text": f"{'✅ ' if m == 'soft' else ''}Мягче", "callback_data": "cfg:mode:soft"},
-        {"text": f"{'✅ ' if m == 'ref' else ''}Эталон деталей", "callback_data": "cfg:mode:ref"},
-        {"text": f"{'✅ ' if m == 'sharp' else ''}Чётче лицо", "callback_data": "cfg:mode:sharp"},
+        {"text": f"{'✅ ' if (not hd and m == 'soft') else ''}Мягче", "callback_data": "cfg:mode:soft"},
+        {"text": f"{'✅ ' if (not hd and m == 'ref') else ''}Эталон деталей", "callback_data": "cfg:mode:ref"},
+        {"text": f"{'✅ ' if (not hd and m == 'sharp') else ''}Чётче лицо", "callback_data": "cfg:mode:sharp"},
     ]
     row_outline = [
         {
@@ -844,7 +891,7 @@ def build_settings_keyboard(state):
             "callback_data": f"cfg:outline:{0 if out else 1}"
         }
     ]
-    return {"inline_keyboard": [row_grid, row_mode, row_outline]}
+    return {"inline_keyboard": [row_hd, row_grid, row_mode, row_outline]}
 
 # ==========================================
 # 7. ПАКЕТНАЯ ОБРАБОТКА ZIP-АРХИВА
@@ -888,7 +935,8 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
                     grid_size=state["grid"],
                     mode=state["mode"],
                     outline=state["outline"],
-                    orig_name=info.filename
+                    orig_name=info.filename,
+                    hd=state.get("hd", True)
                 )
                 converted_files.append((f"{base_name}.tgs", tgs_data))
             except Exception as e:
@@ -928,9 +976,10 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
     out_zip_bytes = out_buf.getvalue()
     out_zip_name = f"{os.path.splitext(zip_filename)[0]}_tgs.zip"
 
+    mode_label = "HD TGS (гладкий)" if state.get("hd", True) else f"Сетка {state['grid']}x{state['grid']}"
     caption = (
         f"✅ Готово! Сконвертировано: {len(converted_files)} из {len(entries)} файлов.\n"
-        f"📐 Сетка: {state['grid']}x{state['grid']} | Обводка: {'ВКЛ' if state['outline'] else 'ВЫКЛ'}"
+        f"📐 Режим: {mode_label} | Обводка: {'ВКЛ' if state['outline'] else 'ВЫКЛ'}"
     )
     if errors:
         caption += f"\n⚠️ Пропущено с ошибкой: {len(errors)}"
@@ -960,7 +1009,8 @@ def send_single_tgs_result(chat_id, uid, file_bytes, orig_name="sticker.gif"):
             grid_size=state["grid"],
             mode=state["mode"],
             outline=state["outline"],
-            orig_name=orig_name
+            orig_name=orig_name,
+            hd=state.get("hd", True)
         )
 
         safe_tg_request(
@@ -970,7 +1020,7 @@ def send_single_tgs_result(chat_id, uid, file_bytes, orig_name="sticker.gif"):
         )
         safe_tg_request("sendMessage", {
             "chat_id": chat_id,
-            "text": f"Готово! Сетка {meta['grid']} | {meta['frames']} кадр. ({meta['sec']} сек) | {meta['kb']} КБ",
+            "text": f"Готово! Режим: {meta['grid']} | {meta['frames']} кадр. ({meta['sec']} сек) | {meta['kb']} КБ",
             "reply_markup": build_settings_keyboard(state)
         })
     except Exception as e:
@@ -1060,8 +1110,10 @@ def run_bot():
                             "chat_id": chat_id,
                             "text": (
                                 "👋 Отправьте мне любые GIF (мелкие и крупные), MP4, PNG/WEBP или целый <b>.ZIP-архив</b> — "
-                                "я превращу их в плавные векторные <b>.TGS</b> стикеры с подавлением цветовых аберраций.\n\n"
-                                "⚙️ Текущие настройки (обводка по умолчанию выключена):"
+                                "я превращу их в плавные векторные <b>.TGS</b> стикеры.
+
+"
+                                "✨ По умолчанию включён <b>HD TGS</b> (гладкий вектор без пикселизации). При необходимости можно переключить на пиксельную сетку ниже:"
                             ),
                             "parse_mode": "HTML",
                             "reply_markup": build_settings_keyboard(state)
@@ -1135,10 +1187,14 @@ def run_bot():
                         _, param, val = data.split(":", 2)
                         state = get_user_state(uid)
 
-                        if param == "grid":
+                        if param == "hd":
+                            state["hd"] = (val == "1")
+                        elif param == "grid":
                             state["grid"] = int(val)
+                            state["hd"] = False
                         elif param == "mode":
                             state["mode"] = val
+                            state["hd"] = False
                         elif param == "outline":
                             state["outline"] = (val == "1")
 
