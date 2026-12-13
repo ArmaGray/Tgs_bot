@@ -384,7 +384,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_pass
             simplified = smoothed
 
         coords = [
-            [round(off_x + px * cell_w, 2), round(off_y + py * cell_h, 2)]
+            [round(off_x + px * cell_w, 1), round(off_y + py * cell_h, 1)]
             for px, py in simplified
         ]
         polygons.append(coords)
@@ -398,7 +398,7 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
         sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
         sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_passes=smooth_passes)
         if sil_polys:
-            stroke_w = round(max(cell_w, cell_h) * 0.55, 2)
+            stroke_w = round(max(cell_w, cell_h) * 0.55, 1)
             g_items = []
             for poly in sil_polys:
                 n = len(poly)
@@ -635,7 +635,7 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
     return raw_frames, durations_ms
 
-def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False):
+def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False, smooth_passes_override=None):
     frames = list(raw_frames)
     durs = list(durations_ms)
 
@@ -675,12 +675,12 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         resample_filter = Image.Resampling.LANCZOS
         alpha_thresh = 100
         min_dist_sq = 320
-        smooth_passes = 2
+        smooth_passes = 2 if smooth_passes_override is None else smooth_passes_override
     else:
         resample_filter = Image.Resampling.BILINEAR if mode == "soft" else Image.Resampling.NEAREST
         alpha_thresh = 135 if mode == "sharp" else 115
         min_dist_sq = 900
-        smooth_passes = 1 if mode == "soft" else 0
+        smooth_passes = (1 if mode == "soft" else 0) if smooth_passes_override is None else smooth_passes_override
 
     cleaned_grids = []
     for fr in frames:
@@ -802,21 +802,27 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
 
+    # Telegram жёстко требует <= 64 КБ (65536 байт) для .TGS стикеров;
+    # всё, что больше, Telegram автоматически превращает в обычный документ ("File").
+    MAX_TGS_BYTES = 63500
+
     if hd:
         w0, h0 = raw_frames[0].size
         orig_max = max(w0, h0) if (w0 and h0) else 96
-        start_g = min(112, max(48, orig_max))
+        start_g = min(96, max(48, orig_max))
         hd_steps = [
-            (28, 26, start_g, True),
-            (24, 22, min(start_g, 84), True),
-            (20, 18, min(start_g, 68), True),
-            (16, 16, min(start_g, 56), True),
-            (14, 14, 48, False),
-            (10, 12, 40, False),
+            (24, 22, start_g, True, 2),
+            (20, 18, min(start_g, 76), True, 2),
+            (18, 16, min(start_g, 64), True, 1),
+            (15, 14, min(start_g, 54), False, 1),
+            (12, 12, 46, False, 1),
+            (10, 10, 40, False, 1),
+            (8, 9, 34, False, 1),
+            (6, 8, 28, False, 1),
         ]
         tgs_bytes = None
         meta = None
-        for mf, mc, gs, keep_out in hd_steps:
+        for mf, mc, gs, keep_out, sp in hd_steps:
             tgs_bytes, meta = _render_tgs_from_raw(
                 raw_frames, durations_ms,
                 grid_size=gs,
@@ -824,22 +830,40 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
                 outline=(outline and keep_out),
                 max_frames=mf,
                 max_colors=mc,
-                hd=True
+                hd=True,
+                smooth_passes_override=sp
             )
-            if len(tgs_bytes) <= 63500:
-                break
+            if len(tgs_bytes) <= MAX_TGS_BYTES:
+                return tgs_bytes, meta
+
+        # Крайний резерв для сверхсложных многоцветных GIF, чтобы никогда не уйти за 64 КБ
+        for mf, mc, gs in [(6, 6, 24), (4, 6, 20), (3, 5, 18)]:
+            tgs_bytes, meta = _render_tgs_from_raw(
+                raw_frames, durations_ms,
+                grid_size=gs,
+                mode="ref",
+                outline=False,
+                max_frames=mf,
+                max_colors=mc,
+                hd=True,
+                smooth_passes_override=1
+            )
+            if len(tgs_bytes) <= MAX_TGS_BYTES:
+                return tgs_bytes, meta
+
         return tgs_bytes, meta
 
     tgs_bytes, meta = _render_tgs_from_raw(
         raw_frames, durations_ms, grid_size=grid_size, mode=mode, outline=outline, max_frames=24, hd=False
     )
 
-    if len(tgs_bytes) > 63500:
+    if len(tgs_bytes) > MAX_TGS_BYTES:
         fallback_steps = [
             (18, 12, grid_size, False),
             (14, 10, min(grid_size, 24), False),
             (10, 8, min(grid_size, 20), False),
             (8, 6, 18, False),
+            (6, 5, 16, False),
         ]
         for mf, mc, gs, sm_out in fallback_steps:
             tgs_bytes, meta = _render_tgs_from_raw(
@@ -851,7 +875,7 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
                 max_colors=mc,
                 hd=False
             )
-            if len(tgs_bytes) <= 63500:
+            if len(tgs_bytes) <= MAX_TGS_BYTES:
                 break
 
     return tgs_bytes, meta
@@ -999,7 +1023,7 @@ def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
 def send_single_tgs_result(chat_id, uid, file_bytes, orig_name="sticker.gif"):
     try:
         state = get_user_state(uid)
-        if len(file_bytes) <= 2 * 1024 * 1024:
+        if len(file_bytes) <= 4 * 1024 * 1024:
             state["last_gif"] = file_bytes
             state["last_name"] = orig_name
 
