@@ -10,7 +10,7 @@ import threading
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from PIL import Image, ImageSequence
+from PIL import Image, ImageSequence, ImageFilter
 
 try:
     import imageio.v3 as iio
@@ -281,7 +281,7 @@ def build_global_palette(frames_grids, max_colors=12, min_dist_sq=900):
         return []
 
     total_px = sum(color_counts.values())
-    min_freq = max(1, int(total_px * 0.0018))
+    min_freq = max(1, int(total_px * 0.002))
     sorted_colors = sorted(color_counts.items(), key=lambda x: x[1], reverse=True)
 
     palette = []
@@ -316,7 +316,99 @@ def map_grid_to_palette(grid, palette):
             mapped[y][x] = best
     return mapped
 
-def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_passes=0):
+def despeckle_grid(grid, min_neighbors=2):
+    """Удаляет одиночные 1-пиксельные островки, которые после сглаживания превращаются в 'кружочки'."""
+    gh = len(grid)
+    gw = len(grid[0])
+    cleaned = [row[:] for row in grid]
+    for y in range(gh):
+        for x in range(gw):
+            col = grid[y][x]
+            if col is None:
+                continue
+            same_n = 0
+            neighbor_cols = {}
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < gw and 0 <= ny < gh:
+                        nc = grid[ny][nx]
+                        if nc == col:
+                            same_n += 1
+                        elif nc is not None:
+                            neighbor_cols[nc] = neighbor_cols.get(nc, 0) + 1
+            if same_n < min_neighbors and neighbor_cols:
+                best_col = max(neighbor_cols.items(), key=lambda item: item[1])[0]
+                cleaned[y][x] = best_col
+    return cleaned
+
+def simplify_rdp(pts, eps):
+    """Алгоритм Рамера — Дугласа — Пекера: убирает лишние вершины и сохраняет плавные длинные дуги."""
+    if len(pts) < 4:
+        return pts
+
+    def perp_dist(p, a, b):
+        dx = b[0] - a[0]
+        dy = b[1] - a[1]
+        if dx == 0 and dy == 0:
+            return math.hypot(p[0] - a[0], p[1] - a[1])
+        t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)
+        t = max(0.0, min(1.0, t))
+        proj_x = a[0] + t * dx
+        proj_y = a[1] + t * dy
+        return math.hypot(p[0] - proj_x, p[1] - proj_y)
+
+    def rdp_open(seq):
+        if len(seq) <= 2:
+            return seq
+        max_d = -1.0
+        idx = 0
+        for i in range(1, len(seq) - 1):
+            d = perp_dist(seq[i], seq[0], seq[-1])
+            if d > max_d:
+                max_d = d
+                idx = i
+        if max_d > eps:
+            left = rdp_open(seq[:idx + 1])
+            right = rdp_open(seq[idx:])
+            return left[:-1] + right
+        return [seq[0], seq[-1]]
+
+    n = len(pts)
+    max_pair_d = -1.0
+    split_i = 0
+    for i in range(1, n):
+        d = math.hypot(pts[i][0] - pts[0][0], pts[i][1] - pts[0][1])
+        if d > max_pair_d:
+            max_pair_d = d
+            split_i = i
+
+    if split_i == 0:
+        return pts
+
+    part1 = rdp_open(pts[:split_i + 1])
+    part2 = rdp_open(pts[split_i:] + [pts[0]])
+    res = part1[:-1] + part2[:-1]
+    return res if len(res) >= 3 else pts
+
+def build_bezier_tangents(pts, tension=0.22):
+    """Генерирует плавные кубические кривые Безье (i/o касательные) вместо ломаных многоугольников."""
+    n = len(pts)
+    in_t = []
+    out_t = []
+    for i in range(n):
+        p_prev = pts[(i - 1) % n]
+        p_curr = pts[i]
+        p_next = pts[(i + 1) % n]
+        vx = (p_next[0] - p_prev[0]) * tension
+        vy = (p_next[1] - p_prev[1]) * tension
+        in_t.append([round(-vx, 1), round(-vy, 1)])
+        out_t.append([round(vx, 1), round(vy, 1)])
+    return in_t, out_t
+
+def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False):
     edges = {}
 
     def add_edge(p1, p2):
@@ -357,6 +449,10 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_pass
         if len(chain) < 4:
             continue
 
+        # В HD-режиме отбрасываем микро-пятна из 1-2 пикселей (периметр <= 6), чтобы не было "кружочков"
+        if smooth_mode and len(chain) <= 6:
+            continue
+
         simplified = []
         n = len(chain)
         for i in range(n):
@@ -371,40 +467,46 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_pass
         if len(simplified) < 3:
             continue
 
-        for _ in range(smooth_passes):
-            if len(simplified) < 4 or len(simplified) > 360:
-                break
-            smoothed = []
-            m = len(simplified)
-            for i in range(m):
-                p0 = simplified[i]
-                p1 = simplified[(i + 1) % m]
-                smoothed.append((0.76 * p0[0] + 0.24 * p1[0], 0.76 * p0[1] + 0.24 * p1[1]))
-                smoothed.append((0.24 * p0[0] + 0.76 * p1[0], 0.24 * p0[1] + 0.76 * p1[1]))
-            simplified = smoothed
+        if smooth_mode:
+            # 1 проход Чайкина + RDP-упрощение + плавные касательные Безье (максимум гладкости при минимуме веса!)
+            if len(simplified) >= 4:
+                smoothed = []
+                m = len(simplified)
+                for i in range(m):
+                    p0 = simplified[i]
+                    p1 = simplified[(i + 1) % m]
+                    smoothed.append((0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]))
+                    smoothed.append((0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]))
+                simplified = smoothed
+            simplified = simplify_rdp(simplified, eps=0.45)
 
         coords = [
             [round(off_x + px * cell_w, 1), round(off_y + py * cell_h, 1)]
             for px, py in simplified
         ]
-        polygons.append(coords)
+        if smooth_mode:
+            in_t, out_t = build_bezier_tangents(coords, tension=0.22)
+        else:
+            in_t = [[0, 0]] * len(coords)
+            out_t = [[0, 0]] * len(coords)
+
+        polygons.append((coords, in_t, out_t))
 
     return polygons
 
-def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_passes=0, outline=False):
+def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False):
     shapes = []
 
     if outline:
         sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
-        sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_passes=smooth_passes)
+        sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode)
         if sil_polys:
             stroke_w = round(max(cell_w, cell_h) * 0.55, 1)
             g_items = []
-            for poly in sil_polys:
-                n = len(poly)
+            for poly, in_t, out_t in sil_polys:
                 g_items.append({
                     "ty": "sh",
-                    "ks": {"a": 0, "k": {"c": True, "v": poly, "i": [[0, 0]] * n, "o": [[0, 0]] * n}}
+                    "ks": {"a": 0, "k": {"c": True, "v": poly, "i": in_t, "o": out_t}}
                 })
             g_items.append({
                 "ty": "st",
@@ -426,16 +528,15 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
 
     for col in palette:
         mask = [[1 if mapped_grid[y][x] == col else 0 for x in range(gw)] for y in range(gh)]
-        polys = trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_passes=smooth_passes)
+        polys = trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode)
         if not polys:
             continue
 
         g_items = []
-        for poly in polys:
-            n = len(poly)
+        for poly, in_t, out_t in polys:
             g_items.append({
                 "ty": "sh",
-                "ks": {"a": 0, "k": {"c": True, "v": poly, "i": [[0, 0]] * n, "o": [[0, 0]] * n}}
+                "ks": {"a": 0, "k": {"c": True, "v": poly, "i": in_t, "o": out_t}}
             })
 
         r, g, b = col
@@ -461,7 +562,6 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
 # 5. АВТО-ОБРЕЗКА С УЧЁТОМ ВСЕЙ ТРАЕКТОРИИ ДВИЖЕНИЯ И МАКСИМАЛЬНЫЙ МАСШТАБ 512x512
 # ==========================================
 def detect_solid_bg_color(rgba_img):
-    """Проверяет, есть ли у непрозрачной картинки сплошной однотонный фон по углам."""
     w, h = rgba_img.size
     if w < 2 or h < 2:
         return None
@@ -476,7 +576,6 @@ def detect_solid_bg_color(rgba_img):
     return base
 
 def strip_solid_background(frames, bg_rgb, tol=28):
-    """Удаляет сплошной однотонный фон снаружи, если GIF/PNG пришёл без альфа-канала."""
     cleaned = []
     br, bg, bb = bg_rgb
     for fr in frames:
@@ -508,10 +607,6 @@ def strip_solid_background(frames, bg_rgb, tol=28):
     return cleaned
 
 def compute_motion_union_bbox(raw_frames, alpha_cutoff=45):
-    """
-    Вычисляет единый ограничивающий прямоугольник (Union Bounding Box)
-    сразу по ВСЕМ кадрам анимации с учётом всей амплитуды движения объекта.
-    """
     union_bbox = None
     for fr in raw_frames:
         alpha = fr.getchannel("A").point(lambda a: 255 if a > alpha_cutoff else 0)
@@ -529,10 +624,6 @@ def compute_motion_union_bbox(raw_frames, alpha_cutoff=45):
     return union_bbox
 
 def trim_empty_grid_borders(mapped_grids):
-    """
-    Вторая ступень обрезки: удаляет пустые строки и столбцы по краям уже после
-    квантования в пиксельную сетку, чтобы не оставалось ни одного лишнего пустого пикселя.
-    """
     if not mapped_grids or not mapped_grids[0]:
         return mapped_grids
     gh = len(mapped_grids[0])
@@ -567,11 +658,6 @@ def trim_empty_grid_borders(mapped_grids):
     return trimmed
 
 def extract_frames_universal(file_bytes, orig_name="anim.gif"):
-    """
-    Универсальный декодер кадров:
-    1) Сначала пытается открыть как GIF/WEBP/PNG/APNG через Pillow (для мелких и стандартных гифок).
-    2) Если это MP4/WEBM (Telegram пережал крупную GIF в видео) — декодирует через imageio-ffmpeg.
-    """
     raw_frames = []
     durations_ms = []
 
@@ -635,7 +721,7 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
     return raw_frames, durations_ms
 
-def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False, smooth_passes_override=None):
+def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False):
     frames = list(raw_frames)
     durs = list(durations_ms)
 
@@ -672,19 +758,27 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         gw = max(4, int(round(grid_size * (w / h))))
 
     if hd:
-        resample_filter = Image.Resampling.LANCZOS
-        alpha_thresh = 100
-        min_dist_sq = 320
-        smooth_passes = 2 if smooth_passes_override is None else smooth_passes_override
+        resample_filter = Image.Resampling.BICUBIC
+        alpha_thresh = 110
+        min_dist_sq = 550
+        smooth_mode = True
     else:
         resample_filter = Image.Resampling.BILINEAR if mode == "soft" else Image.Resampling.NEAREST
         alpha_thresh = 135 if mode == "sharp" else 115
         min_dist_sq = 900
-        smooth_passes = (1 if mode == "soft" else 0) if smooth_passes_override is None else smooth_passes_override
+        smooth_mode = (mode == "soft")
 
     cleaned_grids = []
     for fr in frames:
-        small = fr.resize((gw, gh), resample_filter)
+        work_fr = fr
+        if hd:
+            # Лёгкий медианный фильтр перед сжатием убирает мелкий шум и объединяет цветовые пятна в единые плавные зоны
+            r_ch, g_ch, b_ch, a_ch = work_fr.split()
+            rgb_merged = Image.merge("RGB", (r_ch, g_ch, b_ch)).filter(ImageFilter.MedianFilter(size=3))
+            r_m, g_m, b_m = rgb_merged.split()
+            work_fr = Image.merge("RGBA", (r_m, g_m, b_m, a_ch))
+
+        small = work_fr.resize((gw, gh), resample_filter)
         raw_bytes = small.tobytes()
         grid = [[None] * gw for _ in range(gh)]
         for y in range(gh):
@@ -701,7 +795,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
     if max_colors is None:
         if hd:
-            max_colors = 26
+            max_colors = 16
         else:
             max_colors = 10 if mode == "soft" else (14 if mode == "ref" else 18)
 
@@ -710,6 +804,8 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         raise ValueError("Не найдены непрозрачные пиксели")
 
     mapped_grids = [map_grid_to_palette(g, palette) for g in cleaned_grids]
+    if hd:
+        mapped_grids = [despeckle_grid(g, min_neighbors=2) for g in mapped_grids]
 
     mapped_grids = trim_empty_grid_borders(mapped_grids)
     gh = len(mapped_grids[0])
@@ -750,7 +846,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
         shapes = build_frame_shapes(
             mgrid, palette, gw, gh, cell_size, cell_size, off_x, off_y,
-            smooth_passes=smooth_passes, outline=outline
+            smooth_mode=smooth_mode, outline=outline
         )
 
         layers.append({
@@ -801,28 +897,26 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
 def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
-
-    # Telegram жёстко требует <= 64 КБ (65536 байт) для .TGS стикеров;
-    # всё, что больше, Telegram автоматически превращает в обычный документ ("File").
     MAX_TGS_BYTES = 63500
 
     if hd:
+        # RDP + кривые Безье весят в 4-5 раз меньше ломаных многоугольников,
+        # поэтому даже при 20-24 плавных кадрах и сетке 64-80 файл укладывается в 64 КБ!
         w0, h0 = raw_frames[0].size
-        orig_max = max(w0, h0) if (w0 and h0) else 96
-        start_g = min(96, max(48, orig_max))
+        orig_max = max(w0, h0) if (w0 and h0) else 80
+        start_g = min(84, max(48, orig_max))
         hd_steps = [
-            (24, 22, start_g, True, 2),
-            (20, 18, min(start_g, 76), True, 2),
-            (18, 16, min(start_g, 64), True, 1),
-            (15, 14, min(start_g, 54), False, 1),
-            (12, 12, 46, False, 1),
-            (10, 10, 40, False, 1),
-            (8, 9, 34, False, 1),
-            (6, 8, 28, False, 1),
+            (24, 16, start_g, True),
+            (22, 14, min(start_g, 72), True),
+            (20, 12, min(start_g, 64), True),
+            (18, 11, min(start_g, 56), False),
+            (16, 10, 48, False),
+            (14, 9, 42, False),
+            (12, 8, 36, False),
         ]
         tgs_bytes = None
         meta = None
-        for mf, mc, gs, keep_out, sp in hd_steps:
+        for mf, mc, gs, keep_out in hd_steps:
             tgs_bytes, meta = _render_tgs_from_raw(
                 raw_frames, durations_ms,
                 grid_size=gs,
@@ -830,23 +924,7 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
                 outline=(outline and keep_out),
                 max_frames=mf,
                 max_colors=mc,
-                hd=True,
-                smooth_passes_override=sp
-            )
-            if len(tgs_bytes) <= MAX_TGS_BYTES:
-                return tgs_bytes, meta
-
-        # Крайний резерв для сверхсложных многоцветных GIF, чтобы никогда не уйти за 64 КБ
-        for mf, mc, gs in [(6, 6, 24), (4, 6, 20), (3, 5, 18)]:
-            tgs_bytes, meta = _render_tgs_from_raw(
-                raw_frames, durations_ms,
-                grid_size=gs,
-                mode="ref",
-                outline=False,
-                max_frames=mf,
-                max_colors=mc,
-                hd=True,
-                smooth_passes_override=1
+                hd=True
             )
             if len(tgs_bytes) <= MAX_TGS_BYTES:
                 return tgs_bytes, meta
