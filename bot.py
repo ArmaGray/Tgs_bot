@@ -10,7 +10,7 @@ import threading
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from PIL import Image, ImageSequence, ImageFilter
+from PIL import Image, ImageSequence
 
 try:
     import imageio.v3 as iio
@@ -449,7 +449,6 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
         if len(chain) < 4:
             continue
 
-        # Не выбрасываем мелкие детали (глаза, блики), отсеиваем только одиночный 1-px шум при drop_tiny=True
         if drop_tiny and len(chain) <= 4:
             continue
 
@@ -477,7 +476,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
                     smoothed.append((0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]))
                     smoothed.append((0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]))
                 simplified = smoothed
-            simplified = simplify_rdp(simplified, eps=0.35)
+            simplified = simplify_rdp(simplified, eps=0.4)
 
         coords = [
             [round(off_x + px * cell_w, 1), round(off_y + py * cell_h, 1)]
@@ -494,7 +493,6 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
     return polygons
 
 def get_dominant_fill_color(mapped_grid, palette):
-    """Находит основной (самый массовый) цвет персонажа для сплошной подложки под силуэтом."""
     counts = {}
     for row in mapped_grid:
         for col in row:
@@ -512,7 +510,6 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
     if outline or base_underlay:
         sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode, drop_tiny=False)
 
-    # 1. Внешняя обводка (если включена пользователем)
     if outline and sil_polys:
         stroke_w = round(max(cell_w, cell_h) * 0.55, 1)
         g_items = []
@@ -539,7 +536,6 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
         })
         shapes.append({"ty": "gr", "it": g_items})
 
-    # 2. Сплошная базовая заливка всего силуэта (убирает любые щели и пустоты между сглаженными бляшками!)
     if base_underlay and sil_polys:
         dom_col = get_dominant_fill_color(mapped_grid, palette)
         dr, dg, db = dom_col
@@ -565,7 +561,6 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
         })
         shapes.append({"ty": "gr", "it": g_items})
 
-    # 3. Цветовые слои поверх подложки (с микро-нахлёстом 0.35 px в HD, чтобы стыки были 100% герметичными)
     seam_stroke_w = round(max(0.35, min(cell_w, cell_h) * 0.14), 2) if base_underlay else 0.0
 
     for col in palette:
@@ -950,7 +945,9 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
 def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
-    MAX_TGS_BYTES = 63500
+    # Строгий лимит Telegram для анимированных .tgs стикеров = 65 536 байт (64 КБ).
+    # Ставим порог 63 000 байт (61.5 КБ), чтобы файл гарантированно отправлялся стикером, а не документом.
+    MAX_TGS_BYTES = 63000
 
     if hd:
         w0, h0 = raw_frames[0].size
@@ -964,6 +961,12 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
             (16, 16, 48, False),
             (14, 15, 42, False),
             (12, 14, 36, False),
+            (10, 13, 32, False),
+            (9, 12, 28, False),
+            (8, 11, 24, False),
+            (7, 10, 22, False),
+            (6, 9, 20, False),
+            (5, 8, 18, False),
         ]
         tgs_bytes = None
         meta = None
