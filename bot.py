@@ -263,7 +263,7 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
 
     return result
 
-def build_global_palette(frames_grids, max_colors=12, min_dist_sq=900, min_freq_ratio=0.002):
+def build_global_palette(frames_grids, max_colors=14, min_dist_sq=550, min_freq_ratio=0.001):
     color_counts = {}
     for grid in frames_grids:
         for row in grid:
@@ -317,7 +317,6 @@ def map_grid_to_palette(grid, palette):
     return mapped
 
 def despeckle_grid_gentle(grid):
-    """Удаляет только полностью изолированные 1-пиксельные точки (0 соседей того же цвета), сохраняя все тонкие детали."""
     gh = len(grid)
     gw = len(grid[0])
     cleaned = [row[:] for row in grid]
@@ -345,7 +344,6 @@ def despeckle_grid_gentle(grid):
     return cleaned
 
 def simplify_rdp(pts, eps):
-    """Алгоритм Рамера — Дугласа — Пекера: убирает лишние вершины и сохраняет плавные длинные дуги."""
     if len(pts) < 4:
         return pts
 
@@ -393,8 +391,7 @@ def simplify_rdp(pts, eps):
     res = part1[:-1] + part2[:-1]
     return res if len(res) >= 3 else pts
 
-def build_bezier_tangents(pts, tension=0.18):
-    """Генерирует аккуратные кривые Безье без излишнего втягивания углов внутрь."""
+def build_bezier_tangents(pts, tension=0.16):
     n = len(pts)
     in_t = []
     out_t = []
@@ -408,7 +405,7 @@ def build_bezier_tangents(pts, tension=0.18):
         out_t.append([round(vx, 1), round(vy, 1)])
     return in_t, out_t
 
-def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, drop_tiny=False):
+def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False):
     edges = {}
 
     def add_edge(p1, p2):
@@ -449,9 +446,6 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
         if len(chain) < 4:
             continue
 
-        if drop_tiny and len(chain) <= 4:
-            continue
-
         simplified = []
         n = len(chain)
         for i in range(n):
@@ -476,14 +470,14 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
                     smoothed.append((0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]))
                     smoothed.append((0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]))
                 simplified = smoothed
-            simplified = simplify_rdp(simplified, eps=0.4)
+            simplified = simplify_rdp(simplified, eps=0.35)
 
         coords = [
             [round(off_x + px * cell_w, 1), round(off_y + py * cell_h, 1)]
             for px, py in simplified
         ]
         if smooth_mode:
-            in_t, out_t = build_bezier_tangents(coords, tension=0.18)
+            in_t, out_t = build_bezier_tangents(coords, tension=0.16)
         else:
             in_t = [[0, 0]] * len(coords)
             out_t = [[0, 0]] * len(coords)
@@ -508,8 +502,9 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
     sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
     sil_polys = None
     if outline or base_underlay:
-        sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode, drop_tiny=False)
+        sil_polys = trace_pixel_contours(sil_mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode)
 
+    # 1. Внешняя обводка (только если включена пользователем)
     if outline and sil_polys:
         stroke_w = round(max(cell_w, cell_h) * 0.55, 1)
         g_items = []
@@ -536,6 +531,7 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
         })
         shapes.append({"ty": "gr", "it": g_items})
 
+    # 2. Сплошная базовая заливка силуэта (только заливка, БЕЗ толстой обводки поверх деталей)
     if base_underlay and sil_polys:
         dom_col = get_dominant_fill_color(mapped_grid, palette)
         dr, dg, db = dom_col
@@ -561,11 +557,28 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
         })
         shapes.append({"ty": "gr", "it": g_items})
 
-    seam_stroke_w = round(max(0.35, min(cell_w, cell_h) * 0.14), 2) if base_underlay else 0.0
-
+    # 3. Цветовые слои поверх подложки.
+    # ВНИМАНИЕ: в Lottie/TGS массив "it" рендерится снизу вверх!
+    # Поэтому сначала кладём самую большую по площади цветовою заливку, а мелкие детали (глаза, контуры, руки) — ПОСЛЕДНИМИ, чтобы они были ПОВЕРХ!
+    color_areas = []
     for col in palette:
+        cnt = 0
+        for y in range(gh):
+            for x in range(gw):
+                if mapped_grid[y][x] == col:
+                    cnt += 1
+        if cnt > 0:
+            color_areas.append((cnt, col))
+
+    # Сортируем от самого крупного пятна к самым мелким деталям
+    color_areas.sort(key=lambda item: item[0], reverse=True)
+
+    # Тончайший микро-нахлёст 0.5 px (в координатах 512x512 это меньше 0.1% экрана!) — убирает щели и не раздувает детали
+    seam_stroke_w = 0.5 if base_underlay else 0.0
+
+    for _, col in color_areas:
         mask = [[1 if mapped_grid[y][x] == col else 0 for x in range(gw)] for y in range(gh)]
-        polys = trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode, drop_tiny=False)
+        polys = trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=smooth_mode)
         if not polys:
             continue
 
@@ -838,7 +851,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
     if max_colors is None:
         if hd:
-            max_colors = 24
+            max_colors = 20
         else:
             max_colors = 10 if mode == "soft" else (14 if mode == "ref" else 18)
 
@@ -945,28 +958,22 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
 def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
-    # Строгий лимит Telegram для анимированных .tgs стикеров = 65 536 байт (64 КБ).
-    # Ставим порог 63 000 байт (61.5 КБ), чтобы файл гарантированно отправлялся стикером, а не документом.
     MAX_TGS_BYTES = 63000
 
     if hd:
         w0, h0 = raw_frames[0].size
-        orig_max = max(w0, h0) if (w0 and h0) else 84
-        start_g = min(84, max(48, orig_max))
+        orig_max = max(w0, h0) if (w0 and h0) else 80
+        start_g = min(80, max(48, orig_max))
         hd_steps = [
-            (24, 24, start_g, True),
-            (22, 22, min(start_g, 74), True),
-            (20, 20, min(start_g, 64), True),
-            (18, 18, min(start_g, 56), False),
-            (16, 16, 48, False),
-            (14, 15, 42, False),
-            (12, 14, 36, False),
-            (10, 13, 32, False),
-            (9, 12, 28, False),
-            (8, 11, 24, False),
-            (7, 10, 22, False),
-            (6, 9, 20, False),
-            (5, 8, 18, False),
+            (22, 20, start_g, True),
+            (20, 18, min(start_g, 70), True),
+            (18, 16, min(start_g, 60), True),
+            (16, 15, min(start_g, 52), False),
+            (14, 14, 46, False),
+            (12, 13, 40, False),
+            (10, 12, 34, False),
+            (8, 11, 28, False),
+            (6, 10, 24, False),
         ]
         tgs_bytes = None
         meta = None
@@ -1230,6 +1237,58 @@ def handle_incoming_file(chat_id, uid, file_id, file_name, is_zip, file_size=0):
 # ==========================================
 # 9. ОСНОВНОЙ ЦИКЛ ПОЛЛИНГА
 # ==========================================
+def extract_media_from_message(msg):
+    """Универсальный поиск GIF / видео / документа / картинки в сообщении (включая пересланные)."""
+    file_id = None
+    file_name = "sticker.gif"
+    file_size = 0
+    is_zip = False
+
+    if "animation" in msg:
+        anim = msg["animation"]
+        file_id = anim["file_id"]
+        file_name = anim.get("file_name") or "anim.mp4"
+        file_size = anim.get("file_size", 0)
+    elif "document" in msg:
+        doc = msg["document"]
+        mime = (doc.get("mime_type") or "").lower()
+        fname = doc.get("file_name") or "file"
+        file_size = doc.get("file_size", 0)
+        if fname.lower().endswith(".zip") or "zip" in mime:
+            file_id = doc["file_id"]
+            file_name = fname
+            is_zip = True
+        elif (
+            mime.startswith("image/")
+            or mime.startswith("video/")
+            or fname.lower().endswith((".gif", ".png", ".webp", ".jpg", ".jpeg", ".mp4", ".webm", ".mov"))
+        ):
+            file_id = doc["file_id"]
+            file_name = fname
+    elif "video" in msg:
+        vid = msg["video"]
+        file_id = vid["file_id"]
+        file_name = vid.get("file_name") or "video.mp4"
+        file_size = vid.get("file_size", 0)
+    elif "video_note" in msg:
+        vn = msg["video_note"]
+        file_id = vn["file_id"]
+        file_name = "videonote.mp4"
+        file_size = vn.get("file_size", 0)
+    elif "photo" in msg:
+        ph = msg["photo"][-1]
+        file_id = ph["file_id"]
+        file_name = "photo.png"
+        file_size = ph.get("file_size", 0)
+    elif "sticker" in msg:
+        stk = msg["sticker"]
+        if not stk.get("is_animated") and not stk.get("is_video"):
+            file_id = stk["file_id"]
+            file_name = "sticker.webp"
+            file_size = stk.get("file_size", 0)
+
+    return file_id, file_name, file_size, is_zip
+
 def run_bot():
     if not BOT_TOKEN:
         print("ERROR: BOT_TOKEN is not set", flush=True)
@@ -1274,48 +1333,7 @@ def run_bot():
                         })
                         continue
 
-                    file_id = None
-                    file_name = "sticker.gif"
-                    file_size = 0
-                    is_zip = False
-
-                    if "animation" in msg:
-                        anim = msg["animation"]
-                        file_id = anim["file_id"]
-                        file_name = anim.get("file_name", "anim.mp4")
-                        file_size = anim.get("file_size", 0)
-                    elif "document" in msg:
-                        doc = msg["document"]
-                        mime = doc.get("mime_type", "")
-                        fname = doc.get("file_name", "file")
-                        file_size = doc.get("file_size", 0)
-                        if fname.lower().endswith(".zip") or "zip" in mime:
-                            file_id = doc["file_id"]
-                            file_name = fname
-                            is_zip = True
-                        elif (
-                            mime.startswith("image/")
-                            or mime.startswith("video/")
-                            or fname.lower().endswith((".gif", ".png", ".webp", ".jpg", ".jpeg", ".mp4", ".webm", ".mov"))
-                        ):
-                            file_id = doc["file_id"]
-                            file_name = fname
-                    elif "video" in msg:
-                        vid = msg["video"]
-                        file_id = vid["file_id"]
-                        file_name = vid.get("file_name", "video.mp4")
-                        file_size = vid.get("file_size", 0)
-                    elif "photo" in msg:
-                        ph = msg["photo"][-1]
-                        file_id = ph["file_id"]
-                        file_name = "photo.png"
-                        file_size = ph.get("file_size", 0)
-                    elif "sticker" in msg:
-                        stk = msg["sticker"]
-                        if not stk.get("is_animated") and not stk.get("is_video"):
-                            file_id = stk["file_id"]
-                            file_name = "sticker.webp"
-                            file_size = stk.get("file_size", 0)
+                    file_id, file_name, file_size, is_zip = extract_media_from_message(msg)
 
                     if file_id:
                         threading.Thread(
