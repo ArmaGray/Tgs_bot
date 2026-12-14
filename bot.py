@@ -81,8 +81,9 @@ def get_user_state(uid):
             "last_name": "sticker.gif"
         }
     return USER_STATE[uid]
+
 def safe_tg_request(method, data=None, files=None, max_retries=6):
-    url = f"https://telegram.org{BOT_TOKEN}/{method}"
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     chat_id = (data or {}).get("chat_id")
 
     for attempt in range(max_retries):
@@ -152,9 +153,10 @@ def safe_tg_request(method, data=None, files=None, max_retries=6):
 def download_tg_file(file_id):
     info = safe_tg_request("getFile", {"file_id": file_id})
     file_path = info["result"]["file_path"]
-    dl_url = f"https://telegram.org{BOT_TOKEN}/{file_path}"
+    dl_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}"
     with urllib.request.urlopen(dl_url, timeout=60) as resp:
         return resp.read(), file_path
+
 def rgb_to_hsv(r, g, b):
     rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
     mx = max(rf, gf, bf)
@@ -243,6 +245,7 @@ def build_exact_palette(frames_grids, max_colors=16, min_dist_sq=900):
         palette.append(col)
 
     return palette
+
 def map_grid_to_palette(grid, palette):
     gw = len(grid[0])
     gh = len(grid)
@@ -380,6 +383,7 @@ def sharpen_and_smooth_boundaries(grid, passes=2):
             break
 
     return cur
+
 def simplify_rdp(pts, eps):
     if len(pts) < 4:
         return pts
@@ -501,6 +505,7 @@ def trace_pixel_contours(mask, gw, gh, smooth_mode=False, rdp_eps=0.75):
 
         polygons.append((simplified, in_t, out_t))
     return polygons
+
 def extract_frame_vector_groups(mapped_grid, gw, gh, smooth_mode=False, outline=False, rdp_eps=0.75):
     groups = []
     if outline:
@@ -577,6 +582,7 @@ def build_lottie_shapes_from_groups(frame_groups, scale, off_x, off_y, outline_w
         shapes.append({"ty": "gr", "it": g_items})
 
     return shapes
+
 def detect_solid_bg_color(rgba_img):
     w, h = rgba_img.size
     if w < 2 or h < 2:
@@ -697,6 +703,7 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
     if not raw_frames:
         raise ValueError("Не удалось извлечь кадры из файла")
     return raw_frames, durations_ms
+
 def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=45, max_colors=None, hd=False, rdp_eps=0.75):
     frames, durs = list(raw_frames), list(durations_ms)
     if len(frames) > max_frames:
@@ -807,4 +814,271 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
     meta = {"grid": f"HD ({gw}x{gh})" if hd else f"{gw}x{gh}", "frames": num_f, "sec": round(total_frames / fps, 2), "kb": round(len(tgs_bytes) / 1024.0, 1)}
     return tgs_bytes, meta
 
+def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
+    raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
+    MAX_TGS_BYTES = 63500
 
+    if hd:
+        hd_steps = [
+            (45, 16, 160, 0.72, True),
+            (36, 14, 144, 0.80, True),
+            (30, 13, 128, 0.88, True),
+            (24, 12, 112, 0.96, False),
+            (20, 11, 96,  1.05, False),
+            (16, 10, 82,  1.15, False),
+            (12, 9,  68,  1.25, False),
+            (9,  8,  54,  1.35, False),
+        ]
+        tgs_bytes, meta = None, None
+        for mf, mc, gs, eps, keep_out in hd_steps:
+            tgs_bytes, meta = _render_tgs_from_raw(
+                raw_frames, durations_ms, grid_size=gs, mode=mode,
+                outline=(outline and keep_out), max_frames=mf, max_colors=mc, hd=True, rdp_eps=eps
+            )
+            if len(tgs_bytes) <= MAX_TGS_BYTES:
+                return tgs_bytes, meta
+        return tgs_bytes, meta
+
+    tgs_bytes, meta = _render_tgs_from_raw(
+        raw_frames, durations_ms, grid_size=grid_size, mode=mode, outline=outline, max_frames=36, hd=False, rdp_eps=0.35
+    )
+
+    if len(tgs_bytes) > MAX_TGS_BYTES:
+        fallback_steps = [
+            (28, 14, grid_size, False),
+            (20, 12, min(grid_size, 24), False),
+            (14, 10, min(grid_size, 20), False),
+            (10, 8,  18, False),
+            (8,  6,  16, False),
+        ]
+        for mf, mc, gs, sm_out in fallback_steps:
+            tgs_bytes, meta = _render_tgs_from_raw(
+                raw_frames, durations_ms, grid_size=gs, mode=("ref" if mode == "soft" else mode),
+                outline=(outline and sm_out), max_frames=mf, max_colors=mc, hd=False, rdp_eps=0.35
+            )
+            if len(tgs_bytes) <= MAX_TGS_BYTES:
+                break
+    return tgs_bytes, meta
+
+def build_settings_keyboard(state):
+    g, m, out, hd = state["grid"], state["mode"], state["outline"], state.get("hd", True)
+    row_hd = [{"text": "✅ ✨ HD TGS (60 FPS гладкий вектор)" if hd else "✨ HD TGS (без пикселизации)", "callback_data": f"cfg:hd:{0 if hd else 1}"}]
+    row_grid = [
+        {"text": f"{'✅ ' if (not hd and g == 20) else ''}20x20", "callback_data": "cfg:grid:20"},
+        {"text": f"{'✅ ' if (not hd and g == 24) else ''}24x24", "callback_data": "cfg:grid:24"},
+        {"text": f"{'✅ ' if (not hd and g == 28) else ''}28x28", "callback_data": "cfg:grid:28"},
+        {"text": f"{'✅ ' if (not hd and g == 32) else ''}32x32", "callback_data": "cfg:grid:32"},
+    ]
+    row_mode = [
+        {"text": f"{'✅ ' if (not hd and m == 'soft') else ''}Мягче", "callback_data": "cfg:mode:soft"},
+        {"text": f"{'✅ ' if (not hd and m == 'ref') else ''}Эталон деталей", "callback_data": "cfg:mode:ref"},
+        {"text": f"{'✅ ' if (not hd and m == 'sharp') else ''}Чётче лицо", "callback_data": "cfg:mode:sharp"},
+    ]
+    row_outline = [{"text": "✅ Обводка" if out else "Без обводки", "callback_data": f"cfg:outline:{0 if out else 1}"}]
+    return {"inline_keyboard": [row_hd, row_grid, row_mode, row_outline]}
+
+def process_zip_archive(chat_id, uid, zip_bytes, zip_filename):
+    state = get_user_state(uid)
+    status_msg = safe_tg_request("sendMessage", {"chat_id": chat_id, "text": "📦 Распаковываю ZIP-архив и конвертирую файлы в .TGS..."})
+    status_mid = status_msg["result"]["message_id"]
+
+    supported_ext = (".gif", ".png", ".webp", ".jpg", ".jpeg", ".mp4", ".webm")
+    converted_files, errors = [], []
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zin:
+        entries = [
+            info for info in zin.infolist()
+            if not info.is_dir() and not os.path.basename(info.filename).startswith(".")
+            and "__MACOSX" not in info.filename and info.filename.lower().endswith(supported_ext)
+        ]
+        if not entries:
+            safe_tg_request("editMessageText", {"chat_id": chat_id, "message_id": status_mid, "text": "⚠️ В архиве не найдено подходящих изображений (GIF, PNG, WEBP, JPG, MP4)."})
+            return
+
+        total = len(entries)
+        for idx, info in enumerate(entries, 1):
+            base_name = os.path.splitext(os.path.basename(info.filename))[0]
+            try:
+                tgs_data, _ = convert_gif_to_tgs(zin.read(info.filename), grid_size=state["grid"], mode=state["mode"], outline=state["outline"], orig_name=info.filename, hd=state.get("hd", True))
+                converted_files.append((f"{base_name}.tgs", tgs_data))
+            except Exception as e:
+                errors.append(f"{os.path.basename(info.filename)}: {e}")
+
+            if idx % 10 == 0 or idx == total:
+                try:
+                    safe_tg_request("editMessageText", {"chat_id": chat_id, "message_id": status_mid, "text": f"⚙️ Обработано {idx} из {total} файлов..."})
+                except Exception:
+                    pass
+
+    if not converted_files:
+        safe_tg_request("editMessageText", {"chat_id": chat_id, "message_id": status_mid, "text": f"❌ Не удалось конвертировать ни один файл.\nОшибки: {'; '.join(errors[:5])}"})
+        return
+
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        used_names = set()
+        for fname, fbytes in converted_files:
+            unique_name, counter = fname, 2
+            while unique_name in used_names:
+                stem, ext = os.path.splitext(fname)
+                unique_name = f"{stem}_{counter}{ext}"
+                counter += 1
+            used_names.add(unique_name)
+            zout.writestr(unique_name, fbytes)
+
+    mode_label = "HD TGS (60 FPS)" if state.get("hd", True) else f"Сетка {state['grid']}x{state['grid']}"
+    caption = f"✅ Готово! Сконвертировано: {len(converted_files)} из {len(entries)} файлов.\n📐 Режим: {mode_label} | Обводка: {'ВКЛ' if state['outline'] else 'ВЫКЛ'}"
+    if errors:
+        caption += f"\n⚠️ Пропущено с ошибкой: {len(errors)}"
+
+    safe_tg_request("sendDocument", data={"chat_id": chat_id, "caption": caption}, files={"document": (f"{os.path.splitext(zip_filename)[0]}_tgs.zip", out_buf.getvalue(), "application/zip")})
+    try:
+        safe_tg_request("deleteMessage", {"chat_id": chat_id, "message_id": status_mid})
+    except Exception:
+        pass
+
+def send_single_tgs_result(chat_id, uid, file_bytes, orig_name="sticker.gif"):
+    try:
+        state = get_user_state(uid)
+        if len(file_bytes) <= 4 * 1024 * 1024:
+            state["last_gif"] = file_bytes
+            state["last_name"] = orig_name
+
+        tgs_bytes, meta = convert_gif_to_tgs(
+            file_bytes, grid_size=state["grid"], mode=state["mode"],
+            outline=state["outline"], orig_name=orig_name, hd=state.get("hd", True)
+        )
+        safe_tg_request("sendSticker", data={"chat_id": chat_id}, files={"sticker": ("sticker.tgs", tgs_bytes, "application/x-tgsticker")})
+        safe_tg_request("sendMessage", {
+            "chat_id": chat_id,
+            "text": f"Готово! Режим: {meta['grid']} | {meta['frames']} кадр. ({meta['sec']} сек) | {meta['kb']} КБ",
+            "reply_markup": build_settings_keyboard(state)
+        })
+    except Exception as e:
+        print(f"[ConvertError] {orig_name}: {e}", flush=True)
+        try:
+            safe_tg_request("sendMessage", {"chat_id": chat_id, "text": f"❌ Ошибка обработки ({orig_name}): {e}"})
+        except Exception:
+            pass
+
+def handle_incoming_file(chat_id, uid, file_id, file_name, is_zip, file_size=0):
+    with WORKER_SEMAPHORE:
+        status_mid = None
+        try:
+            if file_size and file_size > 20 * 1024 * 1024:
+                safe_tg_request("sendMessage", {"chat_id": chat_id, "text": "⚠️ Файл больше 20 МБ — Telegram Bot API не даёт скачивать такие крупные файлы."})
+                return
+
+            if not is_zip and file_size and file_size > 300 * 1024:
+                st = safe_tg_request("sendMessage", {"chat_id": chat_id, "text": "⏳ Обрабатываю крупный файл, секунду..."})
+                status_mid = st["result"]["message_id"]
+
+            raw_bytes, _ = download_tg_file(file_id)
+            if is_zip:
+                process_zip_archive(chat_id, uid, raw_bytes, file_name)
+            else:
+                send_single_tgs_result(chat_id, uid, raw_bytes, file_name)
+        except Exception as e:
+            print(f"[DownloadError] {file_name}: {e}", flush=True)
+            try:
+                safe_tg_request("sendMessage", {"chat_id": chat_id, "text": f"❌ Ошибка загрузки файла ({file_name}): {e}"})
+            except Exception:
+                pass
+        finally:
+            if status_mid:
+                try:
+                    safe_tg_request("deleteMessage", {"chat_id": chat_id, "message_id": status_mid})
+                except Exception:
+                    pass
+
+def extract_media_from_message(msg):
+    file_id, file_name, file_size, is_zip = None, "sticker.gif", 0, False
+    if "animation" in msg:
+        anim = msg["animation"]
+        file_id, file_name, file_size = anim["file_id"], anim.get("file_name") or "anim.mp4", anim.get("file_size", 0)
+    elif "document" in msg:
+        doc = msg["document"]
+        mime, fname, file_size = (doc.get("mime_type") or "").lower(), doc.get("file_name") or "file", doc.get("file_size", 0)
+        if fname.lower().endswith(".zip") or "zip" in mime:
+            file_id, file_name, is_zip = doc["file_id"], fname, True
+        elif mime.startswith(("image/", "video/")) or fname.lower().endswith((".gif", ".png", ".webp", ".jpg", ".jpeg", ".mp4", ".webm", ".mov")):
+            file_id, file_name = doc["file_id"], fname
+    elif "video" in msg:
+        vid = msg["video"]
+        file_id, file_name, file_size = vid["file_id"], vid.get("file_name") or "video.mp4", vid.get("file_size", 0)
+    elif "video_note" in msg:
+        vn = msg["video_note"]
+        file_id, file_name, file_size = vn["file_id"], "videonote.mp4", vn.get("file_size", 0)
+    elif "photo" in msg:
+        ph = msg["photo"][-1]
+        file_id, file_name, file_size = ph["file_id"], "photo.png", ph.get("file_size", 0)
+    elif "sticker" in msg:
+        stk = msg["sticker"]
+        if not stk.get("is_animated") and not stk.get("is_video"):
+            file_id, file_name, file_size = stk["file_id"], "sticker.webp", stk.get("file_size", 0)
+    return file_id, file_name, file_size, is_zip
+
+def run_bot():
+    if not BOT_TOKEN:
+        print("ERROR: BOT_TOKEN is not set", flush=True)
+        while True:
+            time.sleep(60)
+    try:
+        safe_tg_request("deleteWebhook", {"drop_pending_updates": False})
+    except Exception as e:
+        print("deleteWebhook warning:", e, flush=True)
+
+    print("Bot started successfully!", flush=True)
+    offset = 0
+    while True:
+        try:
+            updates = safe_tg_request("getUpdates", {"offset": offset, "timeout": 25})
+            for upd in updates.get("result", []):
+                offset = upd["update_id"] + 1
+                if "message" in upd:
+                    msg = upd["message"]
+                    uid, chat_id = msg.get("from", {}).get("id"), msg["chat"]["id"]
+                    if uid not in ALLOWED_USERS:
+                        continue
+                    state = get_user_state(uid)
+                    if msg.get("text", "").startswith("/start"):
+                        start_text = (
+                            "👋 Отправьте мне любые GIF (мелкие и крупные), MP4, PNG/WEBP или целый <b>.ZIP-архив</b> — "
+                            "я превращу их в плавные векторные <b>.TGS</b> стикеры на <b>60 FPS</b>.\n\n"
+                            "✨ По умолчанию включён <b>HD TGS</b> (гладкий вектор, точные цвета и авто-вписывание в 512×512):"
+                        )
+                        safe_tg_request("sendMessage", {"chat_id": chat_id, "text": start_text, "parse_mode": "HTML", "reply_markup": build_settings_keyboard(state)})
+                        continue
+
+                    file_id, file_name, file_size, is_zip = extract_media_from_message(msg)
+                    if file_id:
+                        threading.Thread(target=handle_incoming_file, args=(chat_id, uid, file_id, file_name, is_zip, file_size), daemon=True).start()
+
+                elif "callback_query" in upd:
+                    cq = upd["callback_query"]
+                    uid, cq_id, data = cq["from"]["id"], cq["id"], cq.get("data", "")
+                    msg = cq.get("message", {})
+                    chat_id, msg_id = msg.get("chat", {}).get("id"), msg.get("message_id")
+                    if uid not in ALLOWED_USERS:
+                        safe_tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "⛔ Нет доступа", "show_alert": True})
+                        continue
+                    if data.startswith("cfg:"):
+                        _, param, val = data.split(":", 2)
+                        state = get_user_state(uid)
+                        if param == "hd": state["hd"] = (val == "1")
+                        elif param == "grid": state["grid"], state["hd"] = int(val), False
+                        elif param == "mode": state["mode"], state["hd"] = val, False
+                        elif param == "outline": state["outline"] = (val == "1")
+                        safe_tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🔄 Пересобираю..."})
+                        try:
+                            safe_tg_request("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": msg_id, "reply_markup": build_settings_keyboard(state)})
+                        except Exception:
+                            pass
+                        if state.get("last_gif"):
+                            threading.Thread(target=send_single_tgs_result, args=(chat_id, uid, state["last_gif"], state["last_name"]), daemon=True).start()
+        except Exception as e:
+            print("Loop error:", e, flush=True)
+            time.sleep(10 if "409" in str(e) else 2)
+
+if __name__ == "__main__":
+    run_bot()
