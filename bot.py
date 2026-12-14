@@ -10,7 +10,7 @@ import threading
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from PIL import Image, ImageSequence, ImageFilter
+from PIL import Image, ImageSequence
 
 try:
     import imageio.v3 as iio
@@ -235,11 +235,6 @@ def map_grid_to_palette(grid, palette):
     return mapped
 
 def downsample_preserving_dark_lines(rgba_img, gw, gh, alpha_thresh=115):
-    """
-    Уменьшает кадр до сетки (gw, gh) так, чтобы тонкие тёмные контуры/линии
-    НЕ разрывались в пунктир и точки: в каждом блоке пикселей приоритет отдаётся
-    самому тёмному контурному пикселю, а для заливок берётся центральный/медианный цвет.
-    """
     src_w, src_h = rgba_img.size
     if src_w == gw and src_h == gh:
         raw = rgba_img.tobytes()
@@ -290,8 +285,6 @@ def downsample_preserving_dark_lines(rgba_img, gw, gh, alpha_thresh=115):
             if opaque_cnt == 0 or (opaque_cnt * 3 < total_cnt and darkest_lum > 240):
                 continue
 
-            # Если в ячейке есть тёмная линия контура (lum < 255, т.е. средний канал < 85),
-            # сохраняем именно её — это превращает пунктир и точки обратно в непрерывную линию!
             if darkest_px is not None and darkest_lum < 255:
                 out_row[gx] = darkest_px
             else:
@@ -309,7 +302,6 @@ def fill_internal_holes_and_clean_edges(grid):
     gw = len(grid[0])
     cur = [row[:] for row in grid]
 
-    # Запаиваем любые замкнутые внутренние дырки через flood-fill фона от краёв
     ext_bg = [[False] * gw for _ in range(gh)]
     stack = []
     for x in range(gw):
@@ -353,7 +345,7 @@ def fill_internal_holes_and_clean_edges(grid):
                 rem.append((x, y))
         holes = rem
 
-    # Соединяем диагональные разрывы тёмных линий в 8-связную непрерывную линию
+    # Соединяем диагональные разрывы тёмных линий в 4-связную непрерывную линию
     for y in range(gh - 1):
         for x in range(gw - 1):
             c00 = cur[y][x]
@@ -367,7 +359,6 @@ def fill_internal_holes_and_clean_edges(grid):
                 if c00 is not None and c00 != c10 and c11 is not None and c11 != c10:
                     cur[y][x] = c10
 
-    # Удаляем только оторванные внешние точки (< 4 пикселей)
     visited = [[False] * gw for _ in range(gh)]
     for y in range(gh):
         for x in range(gw):
@@ -662,12 +653,10 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
         im = Image.open(io.BytesIO(file_bytes))
         for frame in ImageSequence.Iterator(im):
             raw_frames.append(frame.convert("RGBA"))
-            dur = frame.info.get("duration", 90)
-            # Защита от слишком быстрой скорости: минимум 75 мс на кадр (~13 кадров/сек для GIF)
-            if not dur or dur < 40:
-                dur = 90
-            elif dur < 75:
-                dur = 75
+            # Сохраняем оригинальную скорость гифки (в GIF шаг задержки обычно 10 мс; корректируем только нули)
+            dur = frame.info.get("duration", 0)
+            if not dur or dur <= 0:
+                dur = 40
             durations_ms.append(dur)
         if raw_frames:
             return raw_frames, durations_ms
@@ -693,8 +682,8 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
             fps_val = None
 
         if not fps_val or fps_val <= 0 or fps_val > 60:
-            fps_val = 20.0
-        frame_dur = max(45, int(round(1000.0 / fps_val)))
+            fps_val = 25.0
+        frame_dur = max(20, int(round(1000.0 / fps_val)))
 
         for idx, frame_arr in enumerate(iio.imiter(tmp_path)):
             if idx >= 180:
@@ -749,7 +738,6 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
     min_dist_sq = 700 if hd else 600
     smooth_mode = True if hd else (mode == "soft")
 
-    # Используем даунсэмплинг с защитой тёмных контуров от разрыва в точки
     cleaned_grids = [downsample_preserving_dark_lines(fr, gw, gh, alpha_thresh=alpha_thresh) for fr in frames]
 
     if max_colors is None:
@@ -783,9 +771,10 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
     fps = 60
     total_sec = sum(dedup_durs) / 1000.0
+    # Ограничение Telegram для анимированных стикеров — строго до 3.0 секунд (180 кадров при 60 FPS)
     if total_sec > 2.98:
         scale_t = 2.98 / total_sec
-        dedup_durs = [max(35, int(round(d * scale_t))) for d in dedup_durs]
+        dedup_durs = [max(17, int(round(d * scale_t))) for d in dedup_durs]
         total_sec = sum(dedup_durs) / 1000.0
 
     total_frames = min(180, max(1, int(round(total_sec * fps))))
@@ -799,25 +788,61 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
                 total_frames = end_f
 
         shapes = build_lottie_shapes_from_groups(f_groups, scale, off_x, off_y, outline_width=outline_w)
+        # Важно для Telegram: строго 3D-массивы [0,0,0] и [100,100,100] в ks и корректный st:0 / ip / op,
+        # иначе Telegram считает .tgs невалидным стикером и отправляет его как обычный файл-документ!
         layers.append({
-            "ddd": 0, "ind": idx + 1, "ty": 4, "nm": f"f_{idx}", "sr": 1,
-            "ks": {"o": {"a": 0, "k": 100}, "r": {"a": 0, "k": 0}, "p": {"a": 0, "k": [256, 256]}, "a": {"a": 0, "k": [256, 256]}, "s": {"a": 0, "k": [100, 100]}},
-            "ao": 0, "shapes": shapes, "ip": curr_f, "op": end_f, "st": curr_f, "bm": 0
+            "ddd": 0,
+            "ind": idx + 1,
+            "ty": 4,
+            "nm": f"f_{idx}",
+            "sr": 1,
+            "ks": {
+                "o": {"a": 0, "k": 100},
+                "r": {"a": 0, "k": 0},
+                "p": {"a": 0, "k": [0, 0, 0]},
+                "a": {"a": 0, "k": [0, 0, 0]},
+                "s": {"a": 0, "k": [100, 100, 100]}
+            },
+            "ao": 0,
+            "shapes": shapes,
+            "ip": curr_f,
+            "op": end_f,
+            "st": 0,
+            "bm": 0
         })
         curr_f = end_f
 
-    lottie = {"tgs": 1, "v": "5.5.2", "fr": fps, "ip": 0, "op": total_frames, "w": 512, "h": 512, "nm": "tgs_anim", "ddd": 0, "assets": [], "layers": layers}
+    # Гарантируем, что op не превышает 180 (жёсткий лимит Telegram для 60 FPS стикеров = 3 секунды)
+    if total_frames > 180:
+        total_frames = 180
+        for lyr in layers:
+            if lyr["op"] > 180:
+                lyr["op"] = 180
+            if lyr["ip"] >= 180:
+                lyr["ip"] = 179
+
+    lottie = {
+        "tgs": 1,
+        "v": "5.5.2",
+        "fr": fps,
+        "ip": 0,
+        "op": total_frames,
+        "w": 512,
+        "h": 512,
+        "nm": "tgs_anim",
+        "ddd": 0,
+        "layers": layers
+    }
     tgs_bytes = gzip.compress(json.dumps(lottie, separators=(",", ":")).encode("utf-8"), compresslevel=9)
     meta = {"grid": f"HD ({gw}x{gh})" if hd else f"{gw}x{gh}", "frames": num_f, "sec": round(total_frames / fps, 2), "kb": round(len(tgs_bytes) / 1024.0, 1)}
     return tgs_bytes, meta
 
 def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
-    MAX_TGS_BYTES = 63500
+    # Telegram отклоняет как стикер (и превращает в файл) любой .tgs больше 64 КБ (65536 байт)
+    MAX_TGS_BYTES = 62000
 
     if hd:
-        # Главный приоритет: сохраняем ВСЕ кадры (до 36) и высокую сетку (96-112px),
-        # упрощая кривые Безье (rdp_eps), чтобы вес укладывался в 64 КБ БЕЗ падения до 12 кадров и 60px!
         hd_steps = [
             (36, 15, 112, 0.45, True),
             (36, 14, 104, 0.55, True),
@@ -827,6 +852,8 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
             (20, 10, 80,  0.95, False),
             (18, 9,  74,  1.05, False),
             (15, 8,  68,  1.15, False),
+            (12, 7,  58,  1.25, False),
+            (10, 6,  48,  1.35, False),
         ]
         tgs_bytes, meta = None, None
         for mf, mc, gs, eps, keep_out in hd_steps:
@@ -848,6 +875,7 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
             (20, 12, min(grid_size, 24), False),
             (16, 10, min(grid_size, 20), False),
             (12, 9,  18, False),
+            (8,  7,  16, False),
         ]
         for mf, mc, gs, sm_out in fallback_steps:
             tgs_bytes, meta = _render_tgs_from_raw(
