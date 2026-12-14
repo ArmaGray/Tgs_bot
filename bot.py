@@ -10,7 +10,7 @@ import threading
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from PIL import Image, ImageSequence
+from PIL import Image, ImageSequence, ImageFilter
 
 try:
     import imageio.v3 as iio
@@ -157,11 +157,7 @@ def download_tg_file(file_id):
     with urllib.request.urlopen(dl_url, timeout=60) as resp:
         return resp.read(), file_path
 
-def build_exact_palette(frames_grids, max_colors=18, min_dist_sq=750):
-    """
-    Собирает палитру так, чтобы обязательно сохранялись тёмные контуры/чёрные линии,
-    яркие акценты и основные заливки без потери мелких деталей.
-    """
+def build_exact_palette(frames_grids, max_colors=18, min_dist_sq=700):
     bin_counts = {}
     bin_sums = {}
     step = 2 if len(frames_grids) > 18 else 1
@@ -191,9 +187,8 @@ def build_exact_palette(frames_grids, max_colors=18, min_dist_sq=750):
         sat = (mx - mn) / 255.0
         lum = (avg_col[0] + avg_col[1] + avg_col[2]) / 3.0
 
-        # Приоритет для тёмных линий/обводок и ярких акцентов, чтобы чёрные линии не вымывались
-        dark_bonus = 18.0 if lum < 65 else (6.0 if lum < 110 else 0.0)
-        sat_bonus = sat * 10.0
+        dark_bonus = 24.0 if lum < 75 else (8.0 if lum < 120 else 0.0)
+        sat_bonus = sat * 12.0
         score = cnt * (1.0 + dark_bonus + sat_bonus)
         clusters.append((score, cnt, avg_col))
 
@@ -205,8 +200,7 @@ def build_exact_palette(frames_grids, max_colors=18, min_dist_sq=750):
             break
         if any((col[0] - p[0]) ** 2 + (col[1] - p[1]) ** 2 + (col[2] - p[2]) ** 2 < min_dist_sq for p in palette):
             continue
-        # Доводим почти чёрные линии до чистого чёрного для идеального контраста
-        if col[0] < 38 and col[1] < 38 and col[2] < 38:
+        if col[0] < 48 and col[1] < 48 and col[2] < 48:
             col = (0, 0, 0)
         palette.append(col)
 
@@ -240,18 +234,82 @@ def map_grid_to_palette(grid, palette):
             out_row[x] = res
     return mapped
 
-def fill_internal_holes_and_clean_edges(grid, passes=1):
+def downsample_preserving_dark_lines(rgba_img, gw, gh, alpha_thresh=115):
     """
-    1. Запаивает внутренние дырки (пиксели None, полностью окружённые предметом),
-       чтобы внутри рисунка не появлялись прозрачные просветы.
-    2. Удаляет только мелкий внешний мусор (< 4 px), не трогая тонкие чёрные линии.
-    3. Мягко выравнивает одиночные ступеньки на стыках без съедания контуров.
+    Уменьшает кадр до сетки (gw, gh) так, чтобы тонкие тёмные контуры/линии
+    НЕ разрывались в пунктир и точки: в каждом блоке пикселей приоритет отдаётся
+    самому тёмному контурному пикселю, а для заливок берётся центральный/медианный цвет.
     """
+    src_w, src_h = rgba_img.size
+    if src_w == gw and src_h == gh:
+        raw = rgba_img.tobytes()
+        grid = [[None] * gw for _ in range(gh)]
+        for y in range(gh):
+            roff = y * gw * 4
+            for x in range(gw):
+                poff = roff + x * 4
+                if raw[poff + 3] >= alpha_thresh:
+                    grid[y][x] = (raw[poff], raw[poff + 1], raw[poff + 2], raw[poff + 3])
+        return grid
+
+    raw = rgba_img.tobytes()
+    grid = [[None] * gw for _ in range(gh)]
+    scale_x = src_w / float(gw)
+    scale_y = src_h / float(gh)
+
+    for gy in range(gh):
+        y0 = int(gy * scale_y)
+        y1 = max(y0 + 1, min(src_h, int((gy + 1) * scale_y)))
+        cy = min(src_h - 1, (y0 + y1) // 2)
+        out_row = grid[gy]
+
+        for gx in range(gw):
+            x0 = int(gx * scale_x)
+            x1 = max(x0 + 1, min(src_w, int((gx + 1) * scale_x)))
+            cx = min(src_w - 1, (x0 + x1) // 2)
+
+            opaque_cnt = 0
+            total_cnt = 0
+            darkest_lum = 999
+            darkest_px = None
+
+            for sy in range(y0, y1):
+                roff = sy * src_w * 4
+                for sx in range(x0, x1):
+                    total_cnt += 1
+                    poff = roff + sx * 4
+                    a = raw[poff + 3]
+                    if a >= alpha_thresh:
+                        opaque_cnt += 1
+                        r, g, b = raw[poff], raw[poff + 1], raw[poff + 2]
+                        lum = r + g + b
+                        if lum < darkest_lum:
+                            darkest_lum = lum
+                            darkest_px = (r, g, b, a)
+
+            if opaque_cnt == 0 or (opaque_cnt * 3 < total_cnt and darkest_lum > 240):
+                continue
+
+            # Если в ячейке есть тёмная линия контура (lum < 255, т.е. средний канал < 85),
+            # сохраняем именно её — это превращает пунктир и точки обратно в непрерывную линию!
+            if darkest_px is not None and darkest_lum < 255:
+                out_row[gx] = darkest_px
+            else:
+                c_off = (cy * src_w + cx) * 4
+                ca = raw[c_off + 3]
+                if ca >= alpha_thresh:
+                    out_row[gx] = (raw[c_off], raw[c_off + 1], raw[c_off + 2], ca)
+                elif darkest_px is not None:
+                    out_row[gx] = darkest_px
+
+    return grid
+
+def fill_internal_holes_and_clean_edges(grid):
     gh = len(grid)
     gw = len(grid[0])
     cur = [row[:] for row in grid]
 
-    # Шаг 1: Находим внешний фон через flood-fill от краёв, а все замкнутые внутренние None заливаем цветом соседей
+    # Запаиваем любые замкнутые внутренние дырки через flood-fill фона от краёв
     ext_bg = [[False] * gw for _ in range(gh)]
     stack = []
     for x in range(gw):
@@ -277,9 +335,8 @@ def fill_internal_holes_and_clean_edges(grid, passes=1):
                 ext_bg[ny][nx] = True
                 stack.append((nx, ny))
 
-    # Заполняем все внутренние дырки итеративно от их краёв
     holes = [(x, y) for y in range(gh) for x in range(gw) if cur[y][x] is None and not ext_bg[y][x]]
-    for _ in range(12):
+    for _ in range(15):
         if not holes:
             break
         rem = []
@@ -296,7 +353,21 @@ def fill_internal_holes_and_clean_edges(grid, passes=1):
                 rem.append((x, y))
         holes = rem
 
-    # Шаг 2: Удаляем оторванные внешние пылинки (< 4 пикселей)
+    # Соединяем диагональные разрывы тёмных линий в 8-связную непрерывную линию
+    for y in range(gh - 1):
+        for x in range(gw - 1):
+            c00 = cur[y][x]
+            c11 = cur[y + 1][x + 1]
+            c10 = cur[y][x + 1]
+            c01 = cur[y + 1][x]
+            if c00 is not None and c00 == c11 and (c00[0] + c00[1] + c00[2]) < 210:
+                if c10 is not None and c10 != c00 and c01 is not None and c01 != c00:
+                    cur[y][x + 1] = c00
+            elif c10 is not None and c10 == c01 and (c10[0] + c10[1] + c10[2]) < 210:
+                if c00 is not None and c00 != c10 and c11 is not None and c11 != c10:
+                    cur[y][x] = c10
+
+    # Удаляем только оторванные внешние точки (< 4 пикселей)
     visited = [[False] * gw for _ in range(gh)]
     for y in range(gh):
         for x in range(gw):
@@ -315,69 +386,6 @@ def fill_internal_holes_and_clean_edges(grid, passes=1):
                 if len(comp) < 4:
                     for cx, cy in comp:
                         cur[cy][cx] = None
-
-    # Шаг 3: Щадящее выравнивание ступенек (не трогаем тёмные линии!)
-    for _ in range(passes):
-        nxt = [row[:] for row in cur]
-        changed = False
-        for y in range(gh):
-            r_curr = cur[y]
-            out_row = nxt[y]
-            for x in range(gw):
-                col = r_curr[x]
-                if col is None:
-                    continue
-                # Тёмные контуры/линии защищаем от затирания
-                if (col[0] + col[1] + col[2]) < 150:
-                    continue
-
-                c_up = cur[y - 1][x] if y > 0 else None
-                c_dn = cur[y + 1][x] if y < gh - 1 else None
-                c_lt = r_curr[x - 1] if x > 0 else None
-                c_rt = r_curr[x + 1] if x < gw - 1 else None
-
-                same_4 = (c_up == col) + (c_dn == col) + (c_lt == col) + (c_rt == col)
-                if same_4 >= 2:
-                    continue
-
-                neighbor_counts = {}
-                none_cnt = 0
-                for dy in (-1, 0, 1):
-                    ny = y + dy
-                    if ny < 0 or ny >= gh:
-                        none_cnt += 3
-                        continue
-                    nr = cur[ny]
-                    for dx in (-1, 0, 1):
-                        if dx == 0 and dy == 0:
-                            continue
-                        nx = x + dx
-                        if nx < 0 or nx >= gw:
-                            none_cnt += 1
-                            continue
-                        nc = nr[nx]
-                        if nc is None:
-                            none_cnt += 1
-                        else:
-                            neighbor_counts[nc] = neighbor_counts.get(nc, 0) + 1
-
-                if same_4 == 0:
-                    if none_cnt >= 5:
-                        out_row[x] = None
-                        changed = True
-                    elif neighbor_counts:
-                        best_c, _ = max(neighbor_counts.items(), key=lambda it: it[1])
-                        out_row[x] = best_c
-                        changed = True
-                elif same_4 == 1 and neighbor_counts:
-                    best_c, best_n = max(neighbor_counts.items(), key=lambda it: it[1])
-                    if best_c != col and best_n >= 6:
-                        out_row[x] = best_c
-                        changed = True
-
-        cur = nxt
-        if not changed:
-            break
 
     return cur
 
@@ -444,7 +452,7 @@ def build_bezier_tangents(pts, tension=0.25):
             out_t.append([0.0, 0.0])
     return in_t, out_t
 
-def trace_pixel_contours(mask, gw, gh, smooth_mode=False, rdp_eps=0.55):
+def trace_pixel_contours(mask, gw, gh, smooth_mode=False, rdp_eps=0.42):
     edges = {}
     for y in range(gh):
         row = mask[y]
@@ -503,7 +511,7 @@ def trace_pixel_contours(mask, gw, gh, smooth_mode=False, rdp_eps=0.55):
         polygons.append((simplified, in_t, out_t))
     return polygons
 
-def extract_frame_vector_groups(mapped_grid, gw, gh, smooth_mode=False, outline=False, rdp_eps=0.55):
+def extract_frame_vector_groups(mapped_grid, gw, gh, smooth_mode=False, outline=False, rdp_eps=0.42):
     groups = []
     if outline:
         sil_mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
@@ -517,11 +525,9 @@ def extract_frame_vector_groups(mapped_grid, gw, gh, smooth_mode=False, outline=
             if col is not None:
                 area_map[col] = area_map.get(col, 0) + 1
 
-    # Сортируем от самого большого по площади цвета (нижний слой-подложка) к самым мелким (глаза, чёрные линии сверху!)
     color_areas = sorted([(cnt, col) for col, cnt in area_map.items()], key=lambda item: item[0], reverse=True)
 
     for idx, (_, col) in enumerate(color_areas):
-        # Самый большой цвет рисуем сплошной подложкой под всем силуэтом — это на 100% исключает дырки на стыках цветов!
         if idx == 0 and len(color_areas) > 1:
             mask = [[1 if mapped_grid[y][x] is not None else 0 for x in range(gw)] for y in range(gh)]
         else:
@@ -560,8 +566,6 @@ def fit_vectors_to_512_square(all_frames_groups, outline_pad_px=0.0):
 
 def build_lottie_shapes_from_groups(frame_groups, scale, off_x, off_y, outline_width=4.0):
     shapes = []
-    # В Lottie первый элемент массива shapes рисуется СВЕРХУ, поэтому переворачиваем порядок слоёв:
-    # мелкие детали и чёрные линии идут первыми (сверху), а сплошная базовая заливка — последней (снизу)!
     ordered_groups = list(reversed(frame_groups))
 
     for kind, col, polys in ordered_groups:
@@ -621,7 +625,7 @@ def strip_solid_background(frames, bg_rgb, tol=42):
         cleaned.append(out)
     return cleaned
 
-def compute_motion_union_bbox(raw_frames, alpha_cutoff=128):
+def compute_motion_union_bbox(raw_frames, alpha_cutoff=120):
     union_bbox = None
     for fr in raw_frames:
         alpha = fr.getchannel("A").point(lambda a: 255 if a > alpha_cutoff else 0)
@@ -658,11 +662,12 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
         im = Image.open(io.BytesIO(file_bytes))
         for frame in ImageSequence.Iterator(im):
             raw_frames.append(frame.convert("RGBA"))
-            # В GIF часто стоит duration=0 или 10..20ms для браузеров (которые ограничивают минимум 100ms).
-            # Нормализуем некорректно малые задержки до 80ms, чтобы анимация не летела слишком быстро!
-            dur = frame.info.get("duration", 80)
-            if not dur or dur < 30:
-                dur = 80
+            dur = frame.info.get("duration", 90)
+            # Защита от слишком быстрой скорости: минимум 75 мс на кадр (~13 кадров/сек для GIF)
+            if not dur or dur < 40:
+                dur = 90
+            elif dur < 75:
+                dur = 75
             durations_ms.append(dur)
         if raw_frames:
             return raw_frames, durations_ms
@@ -688,8 +693,8 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
             fps_val = None
 
         if not fps_val or fps_val <= 0 or fps_val > 60:
-            fps_val = 24.0
-        frame_dur = max(35, int(round(1000.0 / fps_val)))
+            fps_val = 20.0
+        frame_dur = max(45, int(round(1000.0 / fps_val)))
 
         for idx, frame_arr in enumerate(iio.imiter(tmp_path)):
             if idx >= 180:
@@ -710,7 +715,7 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
         raise ValueError("Не удалось извлечь кадры из файла")
     return raw_frames, durations_ms
 
-def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=40, max_colors=None, hd=False, rdp_eps=0.55):
+def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=36, max_colors=None, hd=False, rdp_eps=0.45):
     frames, durs = list(raw_frames), list(durations_ms)
     if len(frames) > max_frames:
         step = len(frames) / float(max_frames)
@@ -727,7 +732,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         if bg_col is not None:
             frames = strip_solid_background(frames, bg_col, tol=42)
 
-    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=128)
+    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=120)
     if union_bbox:
         frames = [fr.crop(union_bbox) for fr in frames]
 
@@ -740,34 +745,22 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
     else:
         gh, gw = grid_size, max(4, int(round(grid_size * (w / h))))
 
-    # Используем NEAREST при ресайзе на высокую сетку, чтобы тонкие чёрные линии НЕ размывались и НЕ исчезали!
-    resample_filter = Image.Resampling.NEAREST if (hd or mode == "sharp") else Image.Resampling.BILINEAR
-    alpha_thresh = 128 if hd else (140 if mode == "sharp" else 120)
-    min_dist_sq = 750 if hd else 650
+    alpha_thresh = 115 if hd else (130 if mode == "sharp" else 115)
+    min_dist_sq = 700 if hd else 600
     smooth_mode = True if hd else (mode == "soft")
 
-    cleaned_grids = []
-    for fr in frames:
-        raw_bytes = fr.resize((gw, gh), resample_filter).tobytes()
-        grid = [[None] * gw for _ in range(gh)]
-        for y in range(gh):
-            row_off = y * gw * 4
-            for x in range(gw):
-                p_off = row_off + x * 4
-                a = raw_bytes[p_off + 3]
-                if a >= alpha_thresh:
-                    grid[y][x] = (raw_bytes[p_off], raw_bytes[p_off + 1], raw_bytes[p_off + 2], a)
-        cleaned_grids.append(grid)
+    # Используем даунсэмплинг с защитой тёмных контуров от разрыва в точки
+    cleaned_grids = [downsample_preserving_dark_lines(fr, gw, gh, alpha_thresh=alpha_thresh) for fr in frames]
 
     if max_colors is None:
-        max_colors = 18 if hd else (14 if mode == "soft" else (18 if mode == "ref" else 22))
+        max_colors = 16 if hd else (14 if mode == "soft" else (18 if mode == "ref" else 22))
 
     palette = build_exact_palette(cleaned_grids, max_colors=max_colors, min_dist_sq=min_dist_sq)
     if not palette:
         raise ValueError("Не найдены непрозрачные пиксели")
 
     mapped_grids = [map_grid_to_palette(g, palette) for g in cleaned_grids]
-    mapped_grids = [fill_internal_holes_and_clean_edges(g, passes=1) for g in mapped_grids]
+    mapped_grids = [fill_internal_holes_and_clean_edges(g) for g in mapped_grids]
 
     mapped_grids = trim_empty_grid_borders(mapped_grids)
     gh, gw = len(mapped_grids[0]), len(mapped_grids[0][0])
@@ -792,7 +785,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
     total_sec = sum(dedup_durs) / 1000.0
     if total_sec > 2.98:
         scale_t = 2.98 / total_sec
-        dedup_durs = [max(25, int(round(d * scale_t))) for d in dedup_durs]
+        dedup_durs = [max(35, int(round(d * scale_t))) for d in dedup_durs]
         total_sec = sum(dedup_durs) / 1000.0
 
     total_frames = min(180, max(1, int(round(total_sec * fps))))
@@ -823,16 +816,17 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
     MAX_TGS_BYTES = 63500
 
     if hd:
-        # Оптимальный баланс между высоким разрешением (сохранение чёрных линий и чёткости) и числом кадров (плавность)
+        # Главный приоритет: сохраняем ВСЕ кадры (до 36) и высокую сетку (96-112px),
+        # упрощая кривые Безье (rdp_eps), чтобы вес укладывался в 64 КБ БЕЗ падения до 12 кадров и 60px!
         hd_steps = [
-            (48, 18, 136, 0.52, True),
-            (40, 16, 128, 0.58, True),
-            (34, 15, 118, 0.65, True),
-            (28, 14, 108, 0.72, False),
-            (24, 13, 96,  0.80, False),
-            (20, 12, 84,  0.88, False),
-            (16, 10, 72,  0.96, False),
-            (12, 9,  60,  1.05, False),
+            (36, 15, 112, 0.45, True),
+            (36, 14, 104, 0.55, True),
+            (32, 13, 96,  0.65, True),
+            (28, 12, 92,  0.75, False),
+            (24, 11, 86,  0.85, False),
+            (20, 10, 80,  0.95, False),
+            (18, 9,  74,  1.05, False),
+            (15, 8,  68,  1.15, False),
         ]
         tgs_bytes, meta = None, None
         for mf, mc, gs, eps, keep_out in hd_steps:
@@ -845,16 +839,15 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
         return tgs_bytes, meta
 
     tgs_bytes, meta = _render_tgs_from_raw(
-        raw_frames, durations_ms, grid_size=grid_size, mode=mode, outline=outline, max_frames=36, hd=False, rdp_eps=0.35
+        raw_frames, durations_ms, grid_size=grid_size, mode=mode, outline=outline, max_frames=32, hd=False, rdp_eps=0.35
     )
 
     if len(tgs_bytes) > MAX_TGS_BYTES:
         fallback_steps = [
-            (28, 15, grid_size, False),
-            (22, 13, min(grid_size, 24), False),
-            (16, 11, min(grid_size, 20), False),
+            (26, 14, grid_size, False),
+            (20, 12, min(grid_size, 24), False),
+            (16, 10, min(grid_size, 20), False),
             (12, 9,  18, False),
-            (10, 8,  16, False),
         ]
         for mf, mc, gs, sm_out in fallback_steps:
             tgs_bytes, meta = _render_tgs_from_raw(
