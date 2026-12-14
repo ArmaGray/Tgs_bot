@@ -220,10 +220,6 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
     return cleaned
 
 def build_clean_palette(frames_grids, max_colors=14, min_dist_sq=2200):
-    """
-    Быстрый сбор чистых цветов оригинала:
-    отсеивает переходные серые/бежевые тона на стыках, сохраняя все яркие акценты и основные заливки.
-    """
     color_counts = {}
     step = 2 if len(frames_grids) > 8 else 1
     for grid in frames_grids[::step]:
@@ -290,13 +286,6 @@ def map_grid_to_palette(grid, palette):
     return mapped
 
 def sanitize_and_smooth_grid(grid, passes=2):
-    """
-    Быстрая 2-проходная очистка и выравнивание пиксельной сетки:
-    1. Убирает одиночные пиксельные зазубрины и микродырки.
-    2. Перекрашивает светлую кайму антиалиасинга на внешнем краю в цвет контура.
-    3. Выравнивает диагональные «лесенки» (majority filter для пограничных пикселей),
-       чтобы векторные кривые ложились максимально плавно, как на оригинальной картинке.
-    """
     gh = len(grid)
     gw = len(grid[0])
     cur = [row[:] for row in grid]
@@ -319,7 +308,6 @@ def sanitize_and_smooth_grid(grid, passes=2):
                 if same_4 >= 3:
                     continue
 
-                # Считаем соседей в окне 3x3
                 neighbor_counts = {}
                 none_cnt = 0
                 for dy in (-1, 0, 1):
@@ -349,7 +337,6 @@ def sanitize_and_smooth_grid(grid, passes=2):
                             changed = True
                     continue
 
-                # 1. Одиночный выступ / пиксельный шум
                 if same_4 == 0:
                     if none_cnt >= 5:
                         out_row[x] = None
@@ -361,7 +348,6 @@ def sanitize_and_smooth_grid(grid, passes=2):
                         changed = True
                         continue
 
-                # 2. Светлый пиксель антиалиасинга на самом внешнем краю рядом с тёмным контуром
                 if none_cnt >= 1 and (col[0] + col[1] + col[2]) > 530:
                     dark_neighbors = {
                         c: cnt for c, cnt in neighbor_counts.items()
@@ -373,8 +359,6 @@ def sanitize_and_smooth_grid(grid, passes=2):
                         changed = True
                         continue
 
-                # 3. Сглаживание «ступенчатых» краёв: если пиксель на краю имеет <=1 соседа своего цвета по 4 сторонам,
-                # а другой цвет/прозрачность доминирует в окне 3x3 (5+ из 8), подравниваем край
                 if p_idx == 1 and same_4 == 1:
                     if none_cnt >= 6:
                         out_row[x] = None
@@ -455,10 +439,6 @@ def chaikin_smooth(pts):
     return nxt
 
 def build_bezier_tangents(pts, tension=0.22):
-    """
-    Повышенное натяжение касательных Безье (0.22) делает все изгибы и контуры
-    максимально плавными и органичными без угловатых изломов.
-    """
     n = len(pts)
     in_t = []
     out_t = []
@@ -467,7 +447,6 @@ def build_bezier_tangents(pts, tension=0.22):
         p_curr = pts[i]
         p_next = pts[(i + 1) % n]
 
-        # Ограничиваем длину касательной половиной расстояния до соседних вершин, чтобы исключить петли на острых углах
         d_prev = math.hypot(p_curr[0] - p_prev[0], p_curr[1] - p_prev[1])
         d_next = math.hypot(p_next[0] - p_curr[0], p_next[1] - p_curr[1])
         span = math.hypot(p_next[0] - p_prev[0], p_next[1] - p_prev[1])
@@ -485,7 +464,7 @@ def build_bezier_tangents(pts, tension=0.22):
 
     return in_t, out_t
 
-def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, rdp_eps=0.65):
+def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, rdp_eps=0.75):
     edges = {}
 
     for y in range(gh):
@@ -541,9 +520,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
             continue
 
         if smooth_mode:
-            # Двойное сглаживание Чайкина превращает ступенчатые углы в плавную дугу,
-            # а RDP с оптимальным допуском оставляет минимум опорных точек для лёгкого и гладкого вектора
-            simplified = chaikin_smooth(simplified)
+            # 1 проход Чайкина + RDP-упрощение: контур гладкий и не раздувает вес файла лишними вершинами
             simplified = chaikin_smooth(simplified)
             simplified = simplify_rdp(simplified, eps=rdp_eps)
 
@@ -561,7 +538,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
 
     return polygons
 
-def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False, seal_seams=False, rdp_eps=0.65):
+def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False, seal_seams=False, rdp_eps=0.75):
     shapes = []
 
     if outline:
@@ -816,7 +793,7 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
     return raw_frames, durations_ms
 
-def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False, rdp_eps=0.65):
+def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False, rdp_eps=0.75):
     frames = list(raw_frames)
     durs = list(durations_ms)
 
@@ -975,8 +952,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
     }
 
     raw_json = json.dumps(lottie, separators=(",", ":")).encode("utf-8")
-    # compresslevel=4 в 2.5 раза быстрее compresslevel=6 при разнице в размере всего ~3%
-    tgs_bytes = gzip.compress(raw_json, compresslevel=4)
+    tgs_bytes = gzip.compress(raw_json, compresslevel=9)
 
     meta = {
         "grid": f"HD ({gw}x{gh})" if hd else f"{gw}x{gh}",
@@ -988,15 +964,18 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
 def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
-    MAX_TGS_BYTES = 63000
+    # Строгий лимит Telegram для анимированных стикеров — 64 КБ (65536 байт)
+    MAX_TGS_BYTES = 63500
 
     if hd:
-        # Высокое разрешение 124px + быстрый шаг подгонки под лимит 64 КБ (обычно срабатывает с 1-го раза)
         hd_steps = [
-            (18, 14, 124, 0.85, True),
-            (15, 12, 108, 0.95, True),
-            (12, 10, 92,  1.05, False),
-            (10, 10, 76,  1.15, False),
+            (18, 12, 112, 0.85, True),
+            (15, 11, 98,  0.95, True),
+            (12, 10, 84,  1.05, False),
+            (10, 9,  70,  1.15, False),
+            (8,  8,  58,  1.25, False),
+            (6,  7,  46,  1.35, False),
+            (5,  6,  36,  1.45, False),
         ]
         tgs_bytes = None
         meta = None
@@ -1022,10 +1001,11 @@ def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig
 
     if len(tgs_bytes) > MAX_TGS_BYTES:
         fallback_steps = [
-            (18, 16, grid_size, False),
-            (14, 14, min(grid_size, 24), False),
-            (10, 12, min(grid_size, 20), False),
-            (8, 10, 18, False),
+            (18, 14, grid_size, False),
+            (14, 12, min(grid_size, 24), False),
+            (10, 10, min(grid_size, 20), False),
+            (8,  8,  18, False),
+            (6,  6,  16, False),
         ]
         for mf, mc, gs, sm_out in fallback_steps:
             tgs_bytes, meta = _render_tgs_from_raw(
