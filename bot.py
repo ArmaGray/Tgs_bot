@@ -10,7 +10,7 @@ import threading
 import urllib.request
 import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from PIL import Image, ImageSequence
+from PIL import Image, ImageSequence, ImageFilter
 
 try:
     import imageio.v3 as iio
@@ -168,7 +168,7 @@ def download_tg_file(file_id):
         return resp.read(), file_path
 
 # ==========================================
-# 4. ЧИСТАЯ ПАЛИТРА, СГЛАЖИВАНИЕ И БЫСТРАЯ ВЕКТОРИЗАЦИЯ
+# 4. ЧИСТАЯ ПАЛИТРА, ЖЁСТКИЕ ГРАНИЦЫ И ГЛАДКАЯ ВЕКТОРИЗАЦИЯ
 # ==========================================
 def rgb_to_hsv(r, g, b):
     rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
@@ -219,7 +219,11 @@ def suppress_chromatic_aberration(rgba_grid, gw, gh, mode="ref"):
 
     return cleaned
 
-def build_clean_palette(frames_grids, max_colors=14, min_dist_sq=2200):
+def build_clean_palette(frames_grids, max_colors=12, min_dist_sq=2500):
+    """
+    Собирает только чистые основные цвета без промежуточных переходных оттенков,
+    чтобы между цветами была резкая граница, а стикер не раздувался по весу.
+    """
     color_counts = {}
     step = 2 if len(frames_grids) > 8 else 1
     for grid in frames_grids[::step]:
@@ -242,7 +246,7 @@ def build_clean_palette(frames_grids, max_colors=14, min_dist_sq=2200):
         mx = max(col)
         mn = min(col)
         sat = (mx - mn) / 255.0
-        bonus = 1.0 + (sat * 15.0 if sat > 0.26 else 0.0)
+        bonus = 1.0 + (sat * 16.0 if sat > 0.25 else 0.0)
         return cnt * bonus
 
     sorted_colors = sorted(color_counts.items(), key=score_color, reverse=True)
@@ -285,12 +289,43 @@ def map_grid_to_palette(grid, palette):
             out_row[x] = res
     return mapped
 
-def sanitize_and_smooth_grid(grid, passes=2):
+def remove_outer_stray_islands(grid):
+    """
+    Удаляет оторванный пиксельный мусор и мелкие точки за краем основного предмета (оставляет только связные компоненты >= 5 пикселей).
+    """
     gh = len(grid)
     gw = len(grid[0])
-    cur = [row[:] for row in grid]
+    visited = [[False] * gw for _ in range(gh)]
+    cleaned = [row[:] for row in grid]
 
-    for p_idx in range(passes):
+    for y in range(gh):
+        for x in range(gw):
+            if cleaned[y][x] is not None and not visited[y][x]:
+                comp = []
+                stack = [(x, y)]
+                visited[y][x] = True
+                while stack:
+                    cx, cy = stack.pop()
+                    comp.append((cx, cy))
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)):
+                        nx, ny = cx + dx, cy + dy
+                        if 0 <= nx < gw and 0 <= ny < gh and not visited[ny][nx] and cleaned[ny][nx] is not None:
+                            visited[ny][nx] = True
+                            stack.append((nx, ny))
+                if len(comp) < 5:
+                    for cx, cy in comp:
+                        cleaned[cy][cx] = None
+    return cleaned
+
+def sharpen_and_smooth_boundaries(grid, passes=2):
+    """
+    Делает чёткую резкую границу между цветами и гладкий внешний контур без лесенок и зазубрин.
+    """
+    gh = len(grid)
+    gw = len(grid[0])
+    cur = remove_outer_stray_islands(grid)
+
+    for _ in range(passes):
         nxt = [row[:] for row in cur]
         changed = False
         for y in range(gh):
@@ -337,8 +372,9 @@ def sanitize_and_smooth_grid(grid, passes=2):
                             changed = True
                     continue
 
+                # 1. Убираем любой одиночный пиксельный выступ на границе (same_4 == 0)
                 if same_4 == 0:
-                    if none_cnt >= 5:
+                    if none_cnt >= 4:
                         out_row[x] = None
                         changed = True
                         continue
@@ -348,7 +384,8 @@ def sanitize_and_smooth_grid(grid, passes=2):
                         changed = True
                         continue
 
-                if none_cnt >= 1 and (col[0] + col[1] + col[2]) > 530:
+                # 2. Убираем светлую кайму антиалиасинга на внешнем краю рядом с тёмным контуром
+                if none_cnt >= 1 and (col[0] + col[1] + col[2]) > 520:
                     dark_neighbors = {
                         c: cnt for c, cnt in neighbor_counts.items()
                         if (c[0] + c[1] + c[2]) < 360
@@ -359,13 +396,14 @@ def sanitize_and_smooth_grid(grid, passes=2):
                         changed = True
                         continue
 
-                if p_idx == 1 and same_4 == 1:
-                    if none_cnt >= 6:
+                # 3. Выравниваем ступеньку на границе двух цветов или на внешнем краю
+                if same_4 == 1:
+                    if none_cnt >= 5:
                         out_row[x] = None
                         changed = True
                     elif neighbor_counts:
                         best_c, best_n = max(neighbor_counts.items(), key=lambda it: it[1])
-                        if best_c != col and best_n >= 6:
+                        if best_c != col and best_n >= 5:
                             out_row[x] = best_c
                             changed = True
 
@@ -438,7 +476,7 @@ def chaikin_smooth(pts):
         nxt.append((0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]))
     return nxt
 
-def build_bezier_tangents(pts, tension=0.22):
+def build_bezier_tangents(pts, tension=0.24):
     n = len(pts)
     in_t = []
     out_t = []
@@ -464,7 +502,7 @@ def build_bezier_tangents(pts, tension=0.22):
 
     return in_t, out_t
 
-def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, rdp_eps=0.75):
+def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, rdp_eps=0.95):
     edges = {}
 
     for y in range(gh):
@@ -502,7 +540,8 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
             if len(chain) > 30000:
                 break
 
-        if len(chain) < 4:
+        # Отбрасываем микроскопические полигоны-шумы меньше 6 рёбер
+        if len(chain) < 6:
             continue
 
         simplified = []
@@ -520,7 +559,6 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
             continue
 
         if smooth_mode:
-            # 1 проход Чайкина + RDP-упрощение: контур гладкий и не раздувает вес файла лишними вершинами
             simplified = chaikin_smooth(simplified)
             simplified = simplify_rdp(simplified, eps=rdp_eps)
 
@@ -529,7 +567,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
             for px, py in simplified
         ]
         if smooth_mode:
-            in_t, out_t = build_bezier_tangents(coords, tension=0.22)
+            in_t, out_t = build_bezier_tangents(coords, tension=0.24)
         else:
             in_t = [[0, 0]] * len(coords)
             out_t = [[0, 0]] * len(coords)
@@ -538,7 +576,7 @@ def trace_pixel_contours(mask, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode
 
     return polygons
 
-def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False, seal_seams=False, rdp_eps=0.75):
+def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_y, smooth_mode=False, outline=False, rdp_eps=0.95):
     shapes = []
 
     if outline:
@@ -579,8 +617,7 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
     color_areas = [(cnt, col) for col, cnt in area_map.items()]
     color_areas.sort(key=lambda item: item[0])
 
-    seam_stroke_w = round(max(0.5, cell_w * 0.14), 2) if seal_seams else 0.0
-
+    # Без размывающих обводок на стыках: чистая векторная заливка 'fl' даёт максимально чёткую, резкую границу между цветами!
     for idx, (_, col) in enumerate(color_areas):
         is_largest_base = (idx == len(color_areas) - 1)
         if is_largest_base and len(color_areas) > 1:
@@ -602,16 +639,6 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
         r, g, b = col
         col_norm = [round(r / 255.0, 3), round(g / 255.0, 3), round(b / 255.0, 3), 1]
 
-        if seam_stroke_w > 0 and not is_largest_base:
-            g_items.append({
-                "ty": "st",
-                "c": {"a": 0, "k": col_norm},
-                "o": {"a": 0, "k": 100},
-                "w": {"a": 0, "k": seam_stroke_w},
-                "lc": 2,
-                "lj": 2
-            })
-
         g_items.append({
             "ty": "fl",
             "c": {"a": 0, "k": col_norm},
@@ -631,7 +658,7 @@ def build_frame_shapes(mapped_grid, palette, gw, gh, cell_w, cell_h, off_x, off_
     return shapes
 
 # ==========================================
-# 5. АВТО-ОБРЕЗКА И МАСШТАБ 512x512
+# 5. ПОЛНОЕ УДАЛЕНИЕ ФОНА И АВТО-ОБРЕЗКА
 # ==========================================
 def detect_solid_bg_color(rgba_img):
     w, h = rgba_img.size
@@ -643,11 +670,11 @@ def detect_solid_bg_color(rgba_img):
         return None
     base = corners[0][:3]
     for c in corners[1:]:
-        if abs(c[0] - base[0]) + abs(c[1] - base[1]) + abs(c[2] - base[2]) > 24:
+        if abs(c[0] - base[0]) + abs(c[1] - base[1]) + abs(c[2] - base[2]) > 35:
             return None
     return base
 
-def strip_solid_background(frames, bg_rgb, tol=30):
+def strip_solid_background(frames, bg_rgb, tol=48):
     cleaned = []
     br, bg, bb = bg_rgb
     for fr in frames:
@@ -678,7 +705,7 @@ def strip_solid_background(frames, bg_rgb, tol=30):
         cleaned.append(out)
     return cleaned
 
-def compute_motion_union_bbox(raw_frames, alpha_cutoff=135):
+def compute_motion_union_bbox(raw_frames, alpha_cutoff=185):
     union_bbox = None
     for fr in raw_frames:
         alpha = fr.getchannel("A").point(lambda a: 255 if a > alpha_cutoff else 0)
@@ -793,7 +820,7 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
     return raw_frames, durations_ms
 
-def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False, rdp_eps=0.75):
+def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max_frames=24, max_colors=None, hd=False, rdp_eps=0.95):
     frames = list(raw_frames)
     durs = list(durations_ms)
 
@@ -812,9 +839,10 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
     if alpha_extrema == (255, 255):
         bg_col = detect_solid_bg_color(frames[0])
         if bg_col is not None:
-            frames = strip_solid_background(frames, bg_col)
+            frames = strip_solid_background(frames, bg_col, tol=48)
 
-    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=135)
+    # Высокий порог прозрачности отсекает полупрозрачный ореол и лишние следы фона за краем предмета
+    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=195)
     if union_bbox:
         frames = [fr.crop(union_bbox) for fr in frames]
 
@@ -831,12 +859,12 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
     if hd:
         resample_filter = Image.Resampling.BILINEAR
-        alpha_thresh = 160
-        min_dist_sq = 2200
+        alpha_thresh = 195
+        min_dist_sq = 2500
         smooth_mode = True
     else:
         resample_filter = Image.Resampling.BILINEAR if mode == "soft" else Image.Resampling.NEAREST
-        alpha_thresh = 150 if mode == "sharp" else 130
+        alpha_thresh = 165 if mode == "sharp" else 145
         min_dist_sq = 900
         smooth_mode = (mode == "soft")
 
@@ -859,7 +887,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
             cleaned_grids.append(suppress_chromatic_aberration(grid, gw, gh, mode=mode))
 
     if max_colors is None:
-        max_colors = 14 if hd else (12 if mode == "soft" else (16 if mode == "ref" else 20))
+        max_colors = 12 if hd else (12 if mode == "soft" else (16 if mode == "ref" else 20))
 
     palette = build_clean_palette(
         cleaned_grids,
@@ -871,7 +899,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
     mapped_grids = [map_grid_to_palette(g, palette) for g in cleaned_grids]
     if hd:
-        mapped_grids = [sanitize_and_smooth_grid(g, passes=2) for g in mapped_grids]
+        mapped_grids = [sharpen_and_smooth_boundaries(g, passes=2) for g in mapped_grids]
 
     mapped_grids = trim_empty_grid_borders(mapped_grids)
     gh = len(mapped_grids[0])
@@ -912,7 +940,7 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
         shapes = build_frame_shapes(
             mgrid, palette, gw, gh, cell_size, cell_size, off_x, off_y,
-            smooth_mode=smooth_mode, outline=outline, seal_seams=hd, rdp_eps=rdp_eps
+            smooth_mode=smooth_mode, outline=outline, rdp_eps=rdp_eps
         )
 
         layers.append({
@@ -964,18 +992,18 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
 def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
-    # Строгий лимит Telegram для анимированных стикеров — 64 КБ (65536 байт)
     MAX_TGS_BYTES = 63500
 
     if hd:
+        # Высокое разрешение сетки 120px + плавная кривая Безье и строгий лимит 64 КБ
         hd_steps = [
-            (18, 12, 112, 0.85, True),
-            (15, 11, 98,  0.95, True),
-            (12, 10, 84,  1.05, False),
-            (10, 9,  70,  1.15, False),
-            (8,  8,  58,  1.25, False),
-            (6,  7,  46,  1.35, False),
-            (5,  6,  36,  1.45, False),
+            (18, 12, 120, 0.95, True),
+            (15, 11, 104, 1.05, True),
+            (12, 10, 88,  1.15, False),
+            (10, 9,  74,  1.25, False),
+            (8,  8,  60,  1.35, False),
+            (6,  7,  48,  1.45, False),
+            (5,  6,  38,  1.55, False),
         ]
         tgs_bytes = None
         meta = None
