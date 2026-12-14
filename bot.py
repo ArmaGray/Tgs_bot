@@ -157,7 +157,110 @@ def download_tg_file(file_id):
     with urllib.request.urlopen(dl_url, timeout=60) as resp:
         return resp.read(), file_path
 
-def build_exact_palette(frames_grids, max_colors=18, min_dist_sq=700):
+# ==========================================
+# УДАЛЕНИЕ ФОНА ТОЛЬКО ПО РЕАЛЬНЫМ КОМПОНЕНТАМ ФОНА (БЕЗ СЪЕДАНИЯ ПЕРСОНАЖА!)
+# ==========================================
+def detect_and_strip_outer_bg(frames, tol=28):
+    """
+    Находит цвет фона только по реальным краям кадра, если фон однотонный (например, чёрный/белый квадрат вокруг кота).
+    НЕ трогает цвета персонажа, даже если у персонажа чёрный нос/глаза/контур!
+    """
+    if not frames:
+        return frames
+
+    # Проверяем, есть ли уже реальная прозрачность
+    alpha_ext = frames[0].getchannel("A").getextrema()
+    if alpha_ext[0] < 200:
+        return frames
+
+    w, h = frames[0].size
+    if w < 4 or h < 4:
+        return frames
+
+    px0 = frames[0].load()
+    border_samples = []
+    for x in range(0, w, max(1, w // 16)):
+        border_samples.append(px0[x, 0][:3])
+        border_samples.append(px0[x, h - 1][:3])
+    for y in range(0, h, max(1, h // 16)):
+        border_samples.append(px0[0, y][:3])
+        border_samples.append(px0[w - 1, y][:3])
+
+    # Ищем доминирующий цвет на внешней рамке (должен занимать >= 60% периметра)
+    bins = {}
+    sums = {}
+    for r, g, b in border_samples:
+        k = (r >> 4, g >> 4, b >> 4)
+        bins[k] = bins.get(k, 0) + 1
+        sr, sg, sb = sums.get(k, (0, 0, 0))
+        sums[k] = (sr + r, sg + g, sb + b)
+
+    best_k, best_cnt = max(bins.items(), key=lambda it: it[1])
+    if best_cnt < len(border_samples) * 0.55:
+        return frames
+
+    sr, sg, sb = sums[best_k]
+    br, bg, bb = int(round(sr / best_cnt)), int(round(sg / best_cnt)), int(round(sb / best_cnt))
+
+    cleaned = []
+    for fr in frames:
+        fw, fh = fr.size
+        out = fr.copy()
+        px = out.load()
+        visited = [[False] * fw for _ in range(fh)]
+        stack = []
+
+        for x in range(fw):
+            for y in (0, fh - 1):
+                r, g, b, a = px[x, y]
+                if a == 0 or (abs(r - br) + abs(g - bg) + abs(b - bb) <= tol):
+                    visited[y][x] = True
+                    px[x, y] = (r, g, b, 0)
+                    stack.append((x, y))
+        for y in range(fh):
+            for x in (0, fw - 1):
+                if not visited[y][x]:
+                    r, g, b, a = px[x, y]
+                    if a == 0 or (abs(r - br) + abs(g - bg) + abs(b - bb) <= tol):
+                        visited[y][x] = True
+                        px[x, y] = (r, g, b, 0)
+                        stack.append((x, y))
+
+        while stack:
+            cx, cy = stack.pop()
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < fw and 0 <= ny < fh and not visited[ny][nx]:
+                    visited[ny][nx] = True
+                    r, g, b, a = px[nx, ny]
+                    if a == 0 or (abs(r - br) + abs(g - bg) + abs(b - bb) <= tol):
+                        px[nx, ny] = (r, g, b, 0)
+                        stack.append((nx, ny))
+
+        cleaned.append(out)
+    return cleaned
+
+def compute_motion_union_bbox(raw_frames, alpha_cutoff=90):
+    union_bbox = None
+    for fr in raw_frames:
+        alpha = fr.getchannel("A").point(lambda a: 255 if a > alpha_cutoff else 0)
+        bb = alpha.getbbox()
+        if bb:
+            if union_bbox is None:
+                union_bbox = bb
+            else:
+                union_bbox = (
+                    min(union_bbox[0], bb[0]),
+                    min(union_bbox[1], bb[1]),
+                    max(union_bbox[2], bb[2]),
+                    max(union_bbox[3], bb[3])
+                )
+    return union_bbox
+
+# ==========================================
+# ПАЛИТРА И ОЧИСТКА КАДРА (БЕЗ УНИЧТОЖЕНИЯ КОНТУРОВ И ЧАСТЕЙ ТЕЛА)
+# ==========================================
+def build_exact_palette(frames_grids, max_colors=18, min_dist_sq=650):
     bin_counts = {}
     bin_sums = {}
     step = 2 if len(frames_grids) > 18 else 1
@@ -187,8 +290,8 @@ def build_exact_palette(frames_grids, max_colors=18, min_dist_sq=700):
         sat = (mx - mn) / 255.0
         lum = (avg_col[0] + avg_col[1] + avg_col[2]) / 3.0
 
-        dark_bonus = 24.0 if lum < 75 else (8.0 if lum < 120 else 0.0)
-        sat_bonus = sat * 12.0
+        dark_bonus = 20.0 if lum < 75 else (6.0 if lum < 120 else 0.0)
+        sat_bonus = sat * 14.0
         score = cnt * (1.0 + dark_bonus + sat_bonus)
         clusters.append((score, cnt, avg_col))
 
@@ -200,7 +303,7 @@ def build_exact_palette(frames_grids, max_colors=18, min_dist_sq=700):
             break
         if any((col[0] - p[0]) ** 2 + (col[1] - p[1]) ** 2 + (col[2] - p[2]) ** 2 < min_dist_sq for p in palette):
             continue
-        if col[0] < 48 and col[1] < 48 and col[2] < 48:
+        if col[0] < 45 and col[1] < 45 and col[2] < 45:
             col = (0, 0, 0)
         palette.append(col)
 
@@ -234,7 +337,7 @@ def map_grid_to_palette(grid, palette):
             out_row[x] = res
     return mapped
 
-def downsample_preserving_dark_lines(rgba_img, gw, gh, alpha_thresh=115):
+def downsample_preserving_dark_lines(rgba_img, gw, gh, alpha_thresh=110):
     src_w, src_h = rgba_img.size
     if src_w == gw and src_h == gh:
         raw = rgba_img.tobytes()
@@ -345,7 +448,6 @@ def fill_internal_holes_and_clean_edges(grid):
                 rem.append((x, y))
         holes = rem
 
-    # Соединяем диагональные разрывы тёмных линий в 4-связную непрерывную линию
     for y in range(gh - 1):
         for x in range(gw - 1):
             c00 = cur[y][x]
@@ -374,12 +476,15 @@ def fill_internal_holes_and_clean_edges(grid):
                         if 0 <= nx < gw and 0 <= ny < gh and not visited[ny][nx] and cur[ny][nx] is not None:
                             visited[ny][nx] = True
                             st.append((nx, ny))
-                if len(comp) < 4:
+                if len(comp) < 3:
                     for cx, cy in comp:
                         cur[cy][cx] = None
 
     return cur
 
+# ==========================================
+# ГЛАДКАЯ ВЕКТОРИЗАЦИЯ (МОРЧ-СКВЕРС + ЧАЙКИН + БЕЗЬЕ)
+# ==========================================
 def simplify_rdp(pts, eps):
     if len(pts) < 4:
         return pts
@@ -493,7 +598,7 @@ def trace_pixel_contours(mask, gw, gh, smooth_mode=False, rdp_eps=0.42):
             continue
 
         if smooth_mode:
-            simplified = simplify_rdp(chaikin_smooth(simplified), eps=rdp_eps)
+            simplified = simplify_rdp(chaikin_smooth(chaikin_smooth(simplified)), eps=rdp_eps)
             in_t, out_t = build_bezier_tangents(simplified, tension=0.25)
         else:
             in_t = [[0.0, 0.0]] * len(simplified)
@@ -531,23 +636,28 @@ def extract_frame_vector_groups(mapped_grid, gw, gh, smooth_mode=False, outline=
     return groups
 
 def fit_vectors_to_512_square(all_frames_groups, outline_pad_px=0.0):
+    """
+    КРИТИЧЕСКИ ВАЖНО:
+    Считаем общий bounding box только по вершинам полигонов (vx, vy) по всем кадрам,
+    а пропорции (aspect ratio) строго сохраняем за счёт единого коэффициента scale = min(...)!
+    """
     min_x, min_y = float("inf"), float("inf")
     max_x, max_y = float("-inf"), float("-inf")
 
     for frame_groups in all_frames_groups:
         for _, _, polys in frame_groups:
-            for pts, in_t, out_t in polys:
-                for (vx, vy), (ix, iy), (ox, oy) in zip(pts, in_t, out_t):
-                    for px, py in ((vx, vy), (vx + ix * 0.5, vy + iy * 0.5), (vx + ox * 0.5, vy + oy * 0.5)):
-                        if px < min_x: min_x = px
-                        if px > max_x: max_x = px
-                        if py < min_y: min_y = py
-                        if py > max_y: max_y = py
+            for pts, _, _ in polys:
+                for vx, vy in pts:
+                    if vx < min_x: min_x = vx
+                    if vx > max_x: max_x = vx
+                    if vy < min_y: min_y = vy
+                    if vy > max_y: max_y = vy
 
     if min_x == float("inf") or max_x <= min_x or max_y <= min_y:
         return 1.0, 0.0, 0.0
 
-    span_w, span_h = max_x - min_x, max_y - min_y
+    span_w = max_x - min_x
+    span_h = max_y - min_y
     target_size = 512.0 - outline_pad_px
     scale = min(target_size / span_w, target_size / span_h)
 
@@ -580,54 +690,6 @@ def build_lottie_shapes_from_groups(frame_groups, scale, off_x, off_y, outline_w
 
     return shapes
 
-def detect_solid_bg_color(rgba_img):
-    w, h = rgba_img.size
-    if w < 2 or h < 2:
-        return None
-    px = rgba_img.load()
-    corners = [px[0, 0], px[w - 1, 0], px[0, h - 1], px[w - 1, h - 1]]
-    if any(c[3] < 240 for c in corners):
-        return None
-    base = corners[0][:3]
-    for c in corners[1:]:
-        if abs(c[0] - base[0]) + abs(c[1] - base[1]) + abs(c[2] - base[2]) > 35:
-            return None
-    return base
-
-def strip_solid_background(frames, bg_rgb, tol=42):
-    cleaned = []
-    br, bg, bb = bg_rgb
-    for fr in frames:
-        w, h = fr.size
-        out = fr.copy()
-        px = out.load()
-        visited = [[False] * w for _ in range(h)]
-        stack = [(x, 0) for x in range(w)] + [(x, h - 1) for x in range(w)] + [(0, y) for y in range(h)] + [(w - 1, y) for y in range(h)]
-
-        while stack:
-            cx, cy = stack.pop()
-            if cx < 0 or cx >= w or cy < 0 or cy >= h or visited[cy][cx]:
-                continue
-            visited[cy][cx] = True
-            r, g, b, a = px[cx, cy]
-            if a == 0 or (abs(r - br) + abs(g - bg) + abs(b - bb) <= tol):
-                px[cx, cy] = (r, g, b, 0)
-                stack.extend(((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)))
-        cleaned.append(out)
-    return cleaned
-
-def compute_motion_union_bbox(raw_frames, alpha_cutoff=120):
-    union_bbox = None
-    for fr in raw_frames:
-        alpha = fr.getchannel("A").point(lambda a: 255 if a > alpha_cutoff else 0)
-        bb = alpha.getbbox()
-        if bb:
-            if union_bbox is None:
-                union_bbox = bb
-            else:
-                union_bbox = (min(union_bbox[0], bb[0]), min(union_bbox[1], bb[1]), max(union_bbox[2], bb[2]), max(union_bbox[3], bb[3]))
-    return union_bbox
-
 def trim_empty_grid_borders(mapped_grids):
     if not mapped_grids or not mapped_grids[0]:
         return mapped_grids
@@ -653,7 +715,6 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
         im = Image.open(io.BytesIO(file_bytes))
         for frame in ImageSequence.Iterator(im):
             raw_frames.append(frame.convert("RGBA"))
-            # Сохраняем оригинальную скорость гифки (в GIF шаг задержки обычно 10 мс; корректируем только нули)
             dur = frame.info.get("duration", 0)
             if not dur or dur <= 0:
                 dur = 40
@@ -716,12 +777,9 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
             sampled_durs.append(sum(durs[s_idx:e_idx]))
         frames, durs = sampled_frames, sampled_durs
 
-    if frames[0].getchannel("A").getextrema() == (255, 255):
-        bg_col = detect_solid_bg_color(frames[0])
-        if bg_col is not None:
-            frames = strip_solid_background(frames, bg_col, tol=42)
+    frames = detect_and_strip_outer_bg(frames, tol=28)
 
-    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=120)
+    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=90)
     if union_bbox:
         frames = [fr.crop(union_bbox) for fr in frames]
 
@@ -734,8 +792,8 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
     else:
         gh, gw = grid_size, max(4, int(round(grid_size * (w / h))))
 
-    alpha_thresh = 115 if hd else (130 if mode == "sharp" else 115)
-    min_dist_sq = 700 if hd else 600
+    alpha_thresh = 110 if hd else (130 if mode == "sharp" else 110)
+    min_dist_sq = 650 if hd else 550
     smooth_mode = True if hd else (mode == "soft")
 
     cleaned_grids = [downsample_preserving_dark_lines(fr, gw, gh, alpha_thresh=alpha_thresh) for fr in frames]
@@ -771,7 +829,6 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
     fps = 60
     total_sec = sum(dedup_durs) / 1000.0
-    # Ограничение Telegram для анимированных стикеров — строго до 3.0 секунд (180 кадров при 60 FPS)
     if total_sec > 2.98:
         scale_t = 2.98 / total_sec
         dedup_durs = [max(17, int(round(d * scale_t))) for d in dedup_durs]
@@ -788,8 +845,6 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
                 total_frames = end_f
 
         shapes = build_lottie_shapes_from_groups(f_groups, scale, off_x, off_y, outline_width=outline_w)
-        # Важно для Telegram: строго 3D-массивы [0,0,0] и [100,100,100] в ks и корректный st:0 / ip / op,
-        # иначе Telegram считает .tgs невалидным стикером и отправляет его как обычный файл-документ!
         layers.append({
             "ddd": 0,
             "ind": idx + 1,
@@ -812,7 +867,6 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
         })
         curr_f = end_f
 
-    # Гарантируем, что op не превышает 180 (жёсткий лимит Telegram для 60 FPS стикеров = 3 секунды)
     if total_frames > 180:
         total_frames = 180
         for lyr in layers:
@@ -839,7 +893,6 @@ def _render_tgs_from_raw(raw_frames, durations_ms, grid_size, mode, outline, max
 
 def convert_gif_to_tgs(file_bytes, grid_size=24, mode="ref", outline=False, orig_name="anim.gif", hd=True):
     raw_frames, durations_ms = extract_frames_universal(file_bytes, orig_name=orig_name)
-    # Telegram отклоняет как стикер (и превращает в файл) любой .tgs больше 64 КБ (65536 байт)
     MAX_TGS_BYTES = 62000
 
     if hd:
