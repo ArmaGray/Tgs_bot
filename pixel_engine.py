@@ -56,6 +56,14 @@ BAYER_2X2 = (
 )
 
 
+def _color_dist_sq(c1, c2):
+    rmean = (c1[0] + c2[0]) >> 1
+    dr = c1[0] - c2[0]
+    dg = c1[1] - c2[1]
+    db = c1[2] - c2[2]
+    return (((512 + rmean) * dr * dr) >> 8) + 4 * dg * dg + (((767 - rmean) * db * db) >> 8)
+
+
 def _render_svg_to_pil(svg_bytes, size=512):
     if not HAS_RESVG:
         raise ValueError("Библиотека resvg-py не установлена для рендера SVG.")
@@ -148,7 +156,7 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
                 break
             pil_img = Image.fromarray(frame_arr).convert("RGBA")
             if max(pil_img.size) > 512:
-                pil_img.thumbnail((512, 512), Image.Resampling.BILINEAR)
+                pil_img.thumbnail((512, 512), Image.Resampling.NEAREST)
             raw_frames.append(pil_img)
             durations_ms.append(frame_dur)
     finally:
@@ -175,7 +183,7 @@ def strip_outer_background(frames, bg_mode="auto"):
     if w < 4 or h < 4:
         return frames
 
-    tol = 28 if bg_mode == "auto" else 56
+    tol = 32 if bg_mode == "auto" else 64
     px0 = frames[0].load()
     border_samples = []
     for x in range(0, w, max(1, w // 16)):
@@ -240,10 +248,10 @@ def strip_outer_background(frames, bg_mode="auto"):
     return cleaned
 
 
-def compute_motion_union_bbox(raw_frames, alpha_cutoff=90):
+def compute_motion_union_bbox(raw_frames, alpha_cutoff=150):
     union_bbox = None
     for fr in raw_frames:
-        alpha = fr.getchannel("A").point(lambda a: 255 if a > alpha_cutoff else 0)
+        alpha = fr.getchannel("A").point(lambda a: 255 if a >= alpha_cutoff else 0)
         bb = alpha.getbbox()
         if bb:
             if union_bbox is None:
@@ -258,11 +266,12 @@ def compute_motion_union_bbox(raw_frames, alpha_cutoff=90):
     return union_bbox
 
 
-def pixelate_frame_preserving_details(rgba_img, gw, gh, alpha_thresh=125):
+def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=165):
     src_w, src_h = rgba_img.size
+    raw = rgba_img.tobytes()
+    grid = [[None] * gw for _ in range(gh)]
+
     if src_w == gw and src_h == gh:
-        raw = rgba_img.tobytes()
-        grid = [[None] * gw for _ in range(gh)]
         for y in range(gh):
             roff = y * gw * 4
             for x in range(gw):
@@ -271,26 +280,22 @@ def pixelate_frame_preserving_details(rgba_img, gw, gh, alpha_thresh=125):
                     grid[y][x] = (raw[poff], raw[poff + 1], raw[poff + 2])
         return grid
 
-    raw = rgba_img.tobytes()
-    grid = [[None] * gw for _ in range(gh)]
     scale_x = src_w / float(gw)
     scale_y = src_h / float(gh)
 
     for gy in range(gh):
         y0 = int(gy * scale_y)
         y1 = max(y0 + 1, min(src_h, int((gy + 1) * scale_y)))
-        cy = min(src_h - 1, (y0 + y1) // 2)
         out_row = grid[gy]
 
         for gx in range(gw):
             x0 = int(gx * scale_x)
             x1 = max(x0 + 1, min(src_w, int((gx + 1) * scale_x)))
-            cx = min(src_w - 1, (x0 + x1) // 2)
 
             opaque_cnt = 0
             total_cnt = 0
-            darkest_lum = 999
-            darkest_rgb = None
+            bucket_counts = {}
+            bucket_sums = {}
 
             for sy in range(y0, y1):
                 roff = sy * src_w * 4
@@ -301,29 +306,29 @@ def pixelate_frame_preserving_details(rgba_img, gw, gh, alpha_thresh=125):
                     if a >= alpha_thresh:
                         opaque_cnt += 1
                         r, g, b = raw[poff], raw[poff + 1], raw[poff + 2]
-                        lum = r + g + b
-                        if lum < darkest_lum:
-                            darkest_lum = lum
-                            darkest_rgb = (r, g, b)
+                        bk = (r >> 4, g >> 4, b >> 4)
+                        bucket_counts[bk] = bucket_counts.get(bk, 0) + 1
+                        if bk in bucket_sums:
+                            sr, sg, sb = bucket_sums[bk]
+                            bucket_sums[bk] = (sr + r, sg + g, sb + b)
+                        else:
+                            bucket_sums[bk] = (r, g, b)
 
-            if opaque_cnt * 2 < total_cnt and (darkest_rgb is None or darkest_lum > 180):
-                continue
-            if opaque_cnt == 0:
+            if opaque_cnt == 0 or opaque_cnt * 2.2 < total_cnt:
                 continue
 
-            if darkest_rgb is not None and darkest_lum < 210:
-                out_row[gx] = darkest_rgb
-            else:
-                c_off = (cy * src_w + cx) * 4
-                if raw[c_off + 3] >= alpha_thresh:
-                    out_row[gx] = (raw[c_off], raw[c_off + 1], raw[c_off + 2])
-                elif darkest_rgb is not None:
-                    out_row[gx] = darkest_rgb
+            best_bk, best_cnt = max(bucket_counts.items(), key=lambda it: it[1])
+            sr, sg, sb = bucket_sums[best_bk]
+            out_row[gx] = (
+                int(round(sr / best_cnt)),
+                int(round(sg / best_cnt)),
+                int(round(sb / best_cnt)),
+            )
 
     return grid
 
 
-def build_adaptive_palette(grids, max_colors=16, min_dist_sq=550):
+def build_adaptive_palette(grids, max_colors=20, min_dist_sq=900):
     bin_counts = {}
     bin_sums = {}
     step = 2 if len(grids) > 16 else 1
@@ -351,11 +356,8 @@ def build_adaptive_palette(grids, max_colors=16, min_dist_sq=550):
         avg_col = (int(round(sr / cnt)), int(round(sg / cnt)), int(round(sb / cnt)))
         mx, mn = max(avg_col), min(avg_col)
         sat = (mx - mn) / 255.0
-        lum = (avg_col[0] + avg_col[1] + avg_col[2]) / 3.0
-
-        dark_bonus = 24.0 if lum < 80 else (6.0 if lum < 130 else 0.0)
-        sat_bonus = sat * 14.0
-        score = cnt * (1.0 + dark_bonus + sat_bonus)
+        sat_bonus = sat * 8.0
+        score = cnt * (1.0 + sat_bonus)
         clusters.append((score, avg_col))
 
     clusters.sort(key=lambda it: it[0], reverse=True)
@@ -364,10 +366,8 @@ def build_adaptive_palette(grids, max_colors=16, min_dist_sq=550):
     for _, col in clusters:
         if len(palette) >= max_colors:
             break
-        if any((col[0] - p[0]) ** 2 + (col[1] - p[1]) ** 2 + (col[2] - p[2]) ** 2 < min_dist_sq for p in palette):
+        if any(_color_dist_sq(col, p) < min_dist_sq for p in palette):
             continue
-        if col[0] < 42 and col[1] < 42 and col[2] < 42:
-            col = (12, 12, 16)
         palette.append(col)
 
     return palette
@@ -378,7 +378,7 @@ def quantize_grid_with_dither(grid, palette, dither=False):
     gw = len(grid[0])
     mapped = [[None] * gw for _ in range(gh)]
     cache = {}
-    dither_amp = 42.0 if len(palette) <= 6 else 26.0
+    dither_amp = 42.0 if len(palette) <= 6 else 24.0
 
     for y in range(gh):
         row = grid[y]
@@ -399,12 +399,12 @@ def quantize_grid_with_dither(grid, palette, dither=False):
             res = cache.get(rgb)
             if res is None:
                 best = palette[0]
-                best_d = 9999999
-                for pr, pg, pb in palette:
-                    d = (r - pr) ** 2 + (g - pg) ** 2 + (b - pb) ** 2
+                best_d = 999999999
+                for pcol in palette:
+                    d = _color_dist_sq(rgb, pcol)
                     if d < best_d:
                         best_d = d
-                        best = (pr, pg, pb)
+                        best = pcol
                 cache[rgb] = best
                 res = best
             out_row[x] = res
@@ -483,18 +483,23 @@ def merge_grid_into_rectangles(grid):
     return color_rects
 
 
+def _fmt_num(val):
+    r = round(val, 1)
+    return int(r) if r == int(r) else r
+
+
 def build_pixel_lottie_shapes(color_rects, cell_size, off_x, off_y):
     shapes = []
     sorted_items = sorted(color_rects.items(), key=lambda it: sum(w * h for _, _, w, h in it[1]), reverse=True)
-    bleed = 0.15
+    bleed = 0.2
 
     for col, rects in sorted_items:
         g_items = []
         for gx, gy, rw, rh in rects:
-            pw = round(rw * cell_size + bleed, 1)
-            ph = round(rh * cell_size + bleed, 1)
-            cx = round(off_x + (gx + rw * 0.5) * cell_size, 1)
-            cy = round(off_y + (gy + rh * 0.5) * cell_size, 1)
+            pw = _fmt_num(rw * cell_size + bleed)
+            ph = _fmt_num(rh * cell_size + bleed)
+            cx = _fmt_num(off_x + (gx + rw * 0.5) * cell_size)
+            cy = _fmt_num(off_y + (gy + rh * 0.5) * cell_size)
             g_items.append({
                 "ty": "rc",
                 "p": {"a": 0, "k": [cx, cy]},
@@ -533,7 +538,7 @@ def _render_pixel_tgs_core(
     speed=1.0,
     bg_mode="auto",
     max_frames=36,
-    max_colors=16,
+    max_colors=20,
 ):
     frames, durs = list(raw_frames), list(durations_ms)
 
@@ -552,7 +557,7 @@ def _render_pixel_tgs_core(
 
     frames = strip_outer_background(frames, bg_mode=bg_mode)
 
-    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=90)
+    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=150)
     if union_bbox:
         frames = [fr.crop(union_bbox) for fr in frames]
 
@@ -567,13 +572,13 @@ def _render_pixel_tgs_core(
         gh = grid_size
         gw = max(4, int(round(grid_size * (w / float(h)))))
 
-    raw_grids = [pixelate_frame_preserving_details(fr, gw, gh) for fr in frames]
+    raw_grids = [pixelate_frame_clean(fr, gw, gh) for fr in frames]
 
     preset = PRESET_PALETTES.get(palette_id)
     if preset is not None:
         palette = preset
     else:
-        dist_sq = 500 if max_colors >= 14 else (850 if max_colors >= 10 else 1300)
+        dist_sq = 750 if max_colors >= 16 else (1200 if max_colors >= 10 else 1800)
         palette = build_adaptive_palette(raw_grids, max_colors=max_colors, min_dist_sq=dist_sq)
 
     if not palette:
@@ -626,7 +631,7 @@ def _render_pixel_tgs_core(
             "ddd": 0,
             "ind": idx + 1,
             "ty": 4,
-            "nm": f"f_{idx}",
+            "nm": f"f{idx}",
             "sr": 1,
             "ks": {
                 "o": {"a": 0, "k": 100},
@@ -660,7 +665,7 @@ def _render_pixel_tgs_core(
         "op": total_frames,
         "w": 512,
         "h": 512,
-        "nm": "pixel_tgs",
+        "nm": "px",
         "ddd": 0,
         "layers": layers,
     }
@@ -689,13 +694,13 @@ def convert_any_to_pixel_tgs(
     MAX_TGS_BYTES = 63000
 
     compression_steps = [
-        (18, 36),
-        (14, 36),
-        (10, 36),
-        (8,  32),
-        (6,  28),
-        (5,  24),
-        (4,  20),
+        (20, 36),
+        (16, 36),
+        (12, 36),
+        (10, 32),
+        (8,  28),
+        (6,  24),
+        (5,  20),
         (4,  15),
     ]
 

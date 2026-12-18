@@ -664,7 +664,6 @@ def run_bot():
                         elif param == "speed":
                             state["speed"] = float(val)
 
-                        safe_tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🔄 Пересобираю..."})
                         try:
                             safe_tg_request(
                                 "editMessageReplyMarkup",
@@ -678,11 +677,21 @@ def run_bot():
                             pass
 
                         if state.get("last_file"):
+                            safe_tg_request("answerCallbackQuery", {"callback_query_id": cq_id, "text": "🔄 Пересобираю..."})
                             threading.Thread(
                                 target=send_single_tgs_result,
                                 args=(chat_id, uid, state["last_file"], state["last_name"]),
                                 daemon=True,
                             ).start()
+                        else:
+                            safe_tg_request(
+                                "answerCallbackQuery",
+                                {
+                                    "callback_query_id": cq_id,
+                                    "text": "✅ Настройка сохранена! Отправьте файл или стикер заново.",
+                                    "show_alert": True,
+                                },
+                            )
 
         except Exception as e:
             print("Loop error:", e, flush=True)
