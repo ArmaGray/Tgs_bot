@@ -258,20 +258,68 @@ def compute_motion_union_bbox(raw_frames, alpha_cutoff=90):
     return union_bbox
 
 
-def pixelate_frame_to_grid(rgba_img, gw, gh, alpha_thresh=115):
+def pixelate_frame_preserving_details(rgba_img, gw, gh, alpha_thresh=125):
     src_w, src_h = rgba_img.size
-    resample = Image.Resampling.NEAREST if (src_w <= gw and src_h <= gh) else Image.Resampling.BOX
-    small = rgba_img.resize((gw, gh), resample)
-    raw = small.tobytes()
-    grid = [[None] * gw for _ in range(gh)]
+    if src_w == gw and src_h == gh:
+        raw = rgba_img.tobytes()
+        grid = [[None] * gw for _ in range(gh)]
+        for y in range(gh):
+            roff = y * gw * 4
+            for x in range(gw):
+                poff = roff + x * 4
+                if raw[poff + 3] >= alpha_thresh:
+                    grid[y][x] = (raw[poff], raw[poff + 1], raw[poff + 2])
+        return grid
 
-    for y in range(gh):
-        roff = y * gw * 4
-        row = grid[y]
-        for x in range(gw):
-            poff = roff + x * 4
-            if raw[poff + 3] >= alpha_thresh:
-                row[x] = (raw[poff], raw[poff + 1], raw[poff + 2])
+    raw = rgba_img.tobytes()
+    grid = [[None] * gw for _ in range(gh)]
+    scale_x = src_w / float(gw)
+    scale_y = src_h / float(gh)
+
+    for gy in range(gh):
+        y0 = int(gy * scale_y)
+        y1 = max(y0 + 1, min(src_h, int((gy + 1) * scale_y)))
+        cy = min(src_h - 1, (y0 + y1) // 2)
+        out_row = grid[gy]
+
+        for gx in range(gw):
+            x0 = int(gx * scale_x)
+            x1 = max(x0 + 1, min(src_w, int((gx + 1) * scale_x)))
+            cx = min(src_w - 1, (x0 + x1) // 2)
+
+            opaque_cnt = 0
+            total_cnt = 0
+            darkest_lum = 999
+            darkest_rgb = None
+
+            for sy in range(y0, y1):
+                roff = sy * src_w * 4
+                for sx in range(x0, x1):
+                    total_cnt += 1
+                    poff = roff + sx * 4
+                    a = raw[poff + 3]
+                    if a >= alpha_thresh:
+                        opaque_cnt += 1
+                        r, g, b = raw[poff], raw[poff + 1], raw[poff + 2]
+                        lum = r + g + b
+                        if lum < darkest_lum:
+                            darkest_lum = lum
+                            darkest_rgb = (r, g, b)
+
+            if opaque_cnt * 2 < total_cnt and (darkest_rgb is None or darkest_lum > 180):
+                continue
+            if opaque_cnt == 0:
+                continue
+
+            if darkest_rgb is not None and darkest_lum < 210:
+                out_row[gx] = darkest_rgb
+            else:
+                c_off = (cy * src_w + cx) * 4
+                if raw[c_off + 3] >= alpha_thresh:
+                    out_row[gx] = (raw[c_off], raw[c_off + 1], raw[c_off + 2])
+                elif darkest_rgb is not None:
+                    out_row[gx] = darkest_rgb
+
     return grid
 
 
@@ -305,8 +353,8 @@ def build_adaptive_palette(grids, max_colors=16, min_dist_sq=550):
         sat = (mx - mn) / 255.0
         lum = (avg_col[0] + avg_col[1] + avg_col[2]) / 3.0
 
-        dark_bonus = 16.0 if lum < 75 else (5.0 if lum < 120 else 0.0)
-        sat_bonus = sat * 12.0
+        dark_bonus = 24.0 if lum < 80 else (6.0 if lum < 130 else 0.0)
+        sat_bonus = sat * 14.0
         score = cnt * (1.0 + dark_bonus + sat_bonus)
         clusters.append((score, avg_col))
 
@@ -318,7 +366,7 @@ def build_adaptive_palette(grids, max_colors=16, min_dist_sq=550):
             break
         if any((col[0] - p[0]) ** 2 + (col[1] - p[1]) ** 2 + (col[2] - p[2]) ** 2 < min_dist_sq for p in palette):
             continue
-        if col[0] < 36 and col[1] < 36 and col[2] < 36:
+        if col[0] < 42 and col[1] < 42 and col[2] < 42:
             col = (12, 12, 16)
         palette.append(col)
 
@@ -478,7 +526,7 @@ def build_pixel_lottie_shapes(color_rects, cell_size, off_x, off_y):
 def _render_pixel_tgs_core(
     raw_frames,
     durations_ms,
-    grid_size=24,
+    grid_size=32,
     palette_id="orig",
     dither=False,
     outline=False,
@@ -519,7 +567,7 @@ def _render_pixel_tgs_core(
         gh = grid_size
         gw = max(4, int(round(grid_size * (w / float(h)))))
 
-    raw_grids = [pixelate_frame_to_grid(fr, gw, gh) for fr in frames]
+    raw_grids = [pixelate_frame_preserving_details(fr, gw, gh) for fr in frames]
 
     preset = PRESET_PALETTES.get(palette_id)
     if preset is not None:
@@ -629,7 +677,7 @@ def _render_pixel_tgs_core(
 
 def convert_any_to_pixel_tgs(
     file_bytes,
-    grid_size=24,
+    grid_size=32,
     palette_id="orig",
     dither=False,
     outline=False,
