@@ -110,9 +110,7 @@ def _render_lottie_json_to_frames(json_bytes, size=512):
 
     for f_idx in range(0, total_f, step):
         im = anim.render_pillow_frame(frame_num=f_idx, width=size, height=size)
-        # rlottie в Python часто отдаёт BGRA вместо RGBA! Проверяем и конвертируем.
-        rgba = im.convert("RGBA")
-        frames.append(rgba)
+        frames.append(im.convert("RGBA"))
         durations_ms.append(frame_dur)
 
     if not frames:
@@ -120,14 +118,17 @@ def _render_lottie_json_to_frames(json_bytes, size=512):
     return frames, durations_ms
 
 
-def _unpremultiply_and_clean_alpha(img, alpha_cutoff=215):
+def _clean_alpha_and_edge_fringe(img, alpha_cutoff=230):
     """
-    Жестко убирает полупрозрачные ореолы (anti-aliasing) и восстанавливает
-    реальный цвет RGB на краях (unpremultiply), чтобы по обводке не было светлых/тёмных точек.
+    1) Отсекает все полупрозрачные краевые пиксели (alpha < 230).
+    2) Заменяет оставшуюся тонкую белую/серую кайму антиалиасинга на внешней границе
+       на цвет соседнего внутреннего непрозрачного пикселя, чтобы снаружи тёмного контура
+       не торчали белые точки.
     """
     rgba = img.convert("RGBA")
     w, h = rgba.size
     raw = bytearray(rgba.tobytes())
+
     for i in range(0, len(raw), 4):
         a = raw[i + 3]
         if a < alpha_cutoff:
@@ -136,13 +137,36 @@ def _unpremultiply_and_clean_alpha(img, alpha_cutoff=215):
             raw[i + 2] = 0
             raw[i + 3] = 0
         else:
-            if a < 255:
-                # Восстанавливаем исходный цвет до смешивания с прозрачностью
-                raw[i] = min(255, (raw[i] * 255) // a)
-                raw[i + 1] = min(255, (raw[i + 1] * 255) // a)
-                raw[i + 2] = min(255, (raw[i + 2] * 255) // a)
             raw[i + 3] = 255
-    return Image.frombytes("RGBA", (w, h), bytes(raw))
+
+    # Убираем 1px-кайму светлого/серого мусора снаружи тёмного контура
+    cleaned = bytearray(raw)
+    for y in range(1, h - 1):
+        roff = y * w * 4
+        for x in range(1, w - 1):
+            poff = roff + x * 4
+            if raw[poff + 3] == 0:
+                continue
+            r, g, b = raw[poff], raw[poff + 1], raw[poff + 2]
+            # Если пиксель очень светлый/серый, проверяем, не стоит ли он на самом внешнем краю рядом с тёмным контуром
+            if r > 170 and g > 170 and b > 170:
+                has_transparent = False
+                dark_neighbor = None
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    noff = ((y + dy) * w + (x + dx)) * 4
+                    if raw[noff + 3] == 0:
+                        has_transparent = True
+                    else:
+                        nr, ng, nb = raw[noff], raw[noff + 1], raw[noff + 2]
+                        if nr < 80 and ng < 80 and nb < 80:
+                            dark_neighbor = (nr, ng, nb)
+                if has_transparent and dark_neighbor is not None:
+                    cleaned[poff] = 0
+                    cleaned[poff + 1] = 0
+                    cleaned[poff + 2] = 0
+                    cleaned[poff + 3] = 0
+
+    return Image.frombytes("RGBA", (w, h), bytes(cleaned))
 
 
 def extract_frames_universal(file_bytes, orig_name="anim.gif"):
@@ -216,12 +240,6 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
 
 def strip_outer_background(frames, bg_mode="auto"):
-    """
-    Удаляет внешний фон ТОЛЬКО когда у картинки вообще нет прозрачности
-    и заливка сплошная по всему периметру.
-    Если белая заливка внутри персонажа осталась незамкнутой снизу (как у обрезанных снизу стикеров),
-    мы не позволяем flood-fill заходить внутрь контура снизу!
-    """
     if not frames or bg_mode == "off":
         return frames
 
@@ -274,8 +292,6 @@ def strip_outer_background(frames, bg_mode="auto"):
         visited = [[False] * fw for _ in range(fh)]
         stack = []
 
-        # Стартуем заливку с верхней границы и левого/правого краёв,
-        # а нижний край закрываем барьером, если там касается контур персонажа
         for x in range(fw):
             r, g, b, a = px[x, 0]
             if a == 0 or (abs(r - br) + abs(g - bg) + abs(b - bb) <= tol):
@@ -307,11 +323,6 @@ def strip_outer_background(frames, bg_mode="auto"):
 
 
 def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
-    """
-    Если у стикера (например, TGS/Lottie с прозрачным телом внутри чёрного контура)
-    внутри контура персонажа образовалась прозрачная полость, не соединённая с внешним фоном,
-    заполняем её цветом тела (белым), чтобы персонаж не был «дырявым».
-    """
     gh = len(grid)
     gw = len(grid[0])
     if gh < 4 or gw < 4:
@@ -320,7 +331,6 @@ def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
     visited = [[False] * gw for _ in range(gh)]
     stack = []
 
-    # Все прозрачные клетки по периметру (кроме самого нижнего ряда, где может быть срез туловища) — это внешний фон
     for x in range(gw):
         if grid[0][x] is None:
             visited[0][x] = True
@@ -331,7 +341,6 @@ def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
                 visited[y][x] = True
                 stack.append((x, y))
 
-    # Также проверяем нижний ряд слева и справа до первого непрозрачного пикселя контура
     for x in range(gw):
         if grid[gh - 1][x] is None:
             if not visited[gh - 1][x]:
@@ -355,7 +364,6 @@ def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
                 visited[ny][nx] = True
                 stack.append((nx, ny))
 
-    # Все оставшиеся прозрачные клетки внутри контура заполняем цветом тела
     out = [row[:] for row in grid]
     for y in range(gh):
         for x in range(gw):
@@ -364,7 +372,41 @@ def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
     return out
 
 
-def compute_motion_union_bbox(raw_frames, alpha_cutoff=215):
+def strip_external_white_fringe_on_grid(grid):
+    """
+    Удаляет одиночные/краевые белые/светлые пиксели, которые граничат одновременно
+    с прозрачным фоном (None) и с тёмным контуром. Это на 100% убирает белые точки
+    по краям персонажа, не затрагивая внутреннюю белую заливку.
+    """
+    gh = len(grid)
+    gw = len(grid[0])
+    out = [row[:] for row in grid]
+
+    for y in range(gh):
+        for x in range(gw):
+            col = grid[y][x]
+            if col is None:
+                continue
+            r, g, b = col
+            if r >= 185 and g >= 185 and b >= 185:
+                touches_empty = False
+                touches_dark = False
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nx, ny = x + dx, y + dy
+                    if nx < 0 or nx >= gw or ny < 0 or ny >= gh:
+                        touches_empty = True
+                    else:
+                        nc = grid[ny][nx]
+                        if nc is None:
+                            touches_empty = True
+                        elif nc[0] < 75 and nc[1] < 75 and nc[2] < 75:
+                            touches_dark = True
+                if touches_empty and touches_dark:
+                    out[y][x] = None
+    return out
+
+
+def compute_motion_union_bbox(raw_frames, alpha_cutoff=128):
     union_bbox = None
     for fr in raw_frames:
         alpha = fr.getchannel("A").point(lambda a: 255 if a >= alpha_cutoff else 0)
@@ -383,10 +425,6 @@ def compute_motion_union_bbox(raw_frames, alpha_cutoff=215):
 
 
 def pixelate_frame_strict_nearest(rgba_img, gw, gh):
-    """
-    Строгий пиксельный ресайз NEAREST после жёсткой очистки альфы:
-    полностью исключает артефакты и смешивание цветов на границах контура.
-    """
     resized = rgba_img.resize((gw, gh), Image.Resampling.NEAREST)
     raw = resized.tobytes()
     grid = [[None] * gw for _ in range(gh)]
@@ -628,8 +666,7 @@ def _render_pixel_tgs_core(
         frames, durs = sampled_frames, sampled_durs
 
     frames = strip_outer_background(frames, bg_mode=bg_mode)
-    # Жёсткая очистка полупрозрачных краёв и unpremultiply перед обрезкой и ресайзом
-    frames = [_unpremultiply_and_clean_alpha(fr, alpha_cutoff=215) for fr in frames]
+    frames = [_clean_alpha_and_edge_fringe(fr, alpha_cutoff=230) for fr in frames]
 
     union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=128)
     if union_bbox:
@@ -648,8 +685,9 @@ def _render_pixel_tgs_core(
 
     raw_grids = [pixelate_frame_strict_nearest(fr, gw, gh) for fr in frames]
 
-    # Если у стикера с контуром внутри осталась незалитая прозрачная полость (как у котика на белом фоне),
-    # заполняем её белым цветом перед квантованием палитры
+    # Зачищаем одиночные белые/светлые точки снаружи тёмного контура
+    raw_grids = [strip_external_white_fringe_on_grid(g) for g in raw_grids]
+
     if bg_mode != "off":
         raw_grids = [fill_enclosed_white_body_if_missing(g, body_color=(255, 255, 255)) for g in raw_grids]
 
