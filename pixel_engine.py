@@ -120,9 +120,10 @@ def _render_lottie_json_to_frames(json_bytes, size=512):
 
 def _clean_alpha_and_edge_fringe(img, alpha_cutoff=245):
     """
-    1) Отсекает все полупрозрачные пиксели (alpha < 245) — даже едва заметный антиалиасинг на белом ореоле.
-    2) Полностью удаляет внешнюю белую/светлую обводку стикера (обычно 4-8 пикселей на холсте 512x512)
-       снаружи тёмного контура с помощью послойного flood-fill от границы прозрачности.
+    1) Отсекает все полупрозрачные пиксели (alpha < 245).
+    2) Полностью удаляет внешнюю белую/серую обводку стикера через полноценный BFS flood-fill
+       от границы прозрачности по всем светлым/серым пикселям (r>120, g>120, b>120),
+       останавливаясь строго на тёмном контуре или цветной заливке.
     """
     rgba = img.convert("RGBA")
     w, h = rgba.size
@@ -137,42 +138,37 @@ def _clean_alpha_and_edge_fringe(img, alpha_cutoff=245):
         else:
             raw[i + 3] = 255
 
-    # До 10 проходов эрозии внешней белой/серой обводки (съедает любую декоративную белую рамку стикера на 512x512,
-    # останавливаясь строго на чёрном контуре, не проникая внутрь персонажа)
-    curr = raw
-    for _ in range(10):
-        nxt = bytearray(curr)
-        changed = False
-        for y in range(h):
-            roff = y * w * 4
-            for x in range(w):
-                poff = roff + x * 4
-                if curr[poff + 3] == 0:
-                    continue
-                r, g, b = curr[poff], curr[poff + 1], curr[poff + 2]
-                # Любой светлый/серый пиксель (ореол или белая обводка стикера)
-                if r > 140 and g > 140 and b > 140:
-                    touches_empty = False
-                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)):
-                        nx, ny = x + dx, y + dy
-                        if nx < 0 or nx >= w or ny < 0 or ny >= h:
-                            touches_empty = True
-                            break
-                        noff = (ny * w + nx) * 4
-                        if curr[noff + 3] == 0:
-                            touches_empty = True
-                            break
-                    if touches_empty:
-                        nxt[poff] = 0
-                        nxt[poff + 1] = 0
-                        nxt[poff + 2] = 0
-                        nxt[poff + 3] = 0
-                        changed = True
-        curr = nxt
-        if not changed:
-            break
+    # Полноценный BFS от всех прозрачных пикселей по внешней белой/серой обводке (любой толщины!)
+    visited = bytearray(w * h)
+    stack = []
 
-    return Image.frombytes("RGBA", (w, h), bytes(curr))
+    for y in range(h):
+        roff = y * w
+        for x in range(w):
+            idx = roff + x
+            if raw[idx * 4 + 3] == 0:
+                visited[idx] = 1
+                stack.append((x, y))
+
+    while stack:
+        cx, cy = stack.pop()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)):
+            nx, ny = cx + dx, cy + dy
+            if 0 <= nx < w and 0 <= ny < h:
+                nidx = ny * w + nx
+                if not visited[nidx]:
+                    visited[nidx] = 1
+                    poff = nidx * 4
+                    r, g, b = raw[poff], raw[poff + 1], raw[poff + 2]
+                    # Съедаем всю внешнюю белую/светло-серую обводку до самого чёрного контура
+                    if r > 120 and g > 120 and b > 120:
+                        raw[poff] = 0
+                        raw[poff + 1] = 0
+                        raw[poff + 2] = 0
+                        raw[poff + 3] = 0
+                        stack.append((nx, ny))
+
+    return Image.frombytes("RGBA", (w, h), bytes(raw))
 
 
 def extract_frames_universal(file_bytes, orig_name="anim.gif"):
@@ -329,10 +325,6 @@ def strip_outer_background(frames, bg_mode="auto"):
 
 
 def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
-    """
-    Заполняет только строго замкнутые со всех 4 сторон (включая нижнюю границу сетки!)
-    прозрачные полости внутри контура, не трогая пространство под ногами персонажа.
-    """
     gh = len(grid)
     gw = len(grid[0])
     if gh < 4 or gw < 4:
@@ -341,7 +333,6 @@ def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
     visited = [[False] * gw for _ in range(gh)]
     stack = []
 
-    # Стартуем со всех 4 границ сетки (верх, низ, лево, право)
     for x in range(gw):
         for y in (0, gh - 1):
             if grid[y][x] is None and not visited[y][x]:
@@ -371,41 +362,35 @@ def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
 
 def strip_external_white_fringe_on_grid(grid):
     """
-    Полностью удаляет любые светлые/белые/серые пиксели по внешнему периметру (связанные с фоном None),
-    пока не упрётся в тёмный контур или цветную заливку.
+    Полный BFS от внешнего фона сетки по всем светлым/серым клеткам:
+    убирает любые остатки внешней белой обводки по всему периметру, не заходя за чёрный контур.
     """
     gh = len(grid)
     gw = len(grid[0])
-    curr = [row[:] for row in grid]
+    out = [row[:] for row in grid]
+    visited = [[False] * gw for _ in range(gh)]
+    stack = []
 
-    for _ in range(4):
-        nxt = [row[:] for row in curr]
-        changed = False
-        for y in range(gh):
-            for x in range(gw):
-                col = curr[y][x]
-                if col is None:
+    for y in range(gh):
+        for x in range(gw):
+            if out[y][x] is None:
+                visited[y][x] = True
+                stack.append((x, y))
+
+    while stack:
+        cx, cy = stack.pop()
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if dx == 0 and dy == 0:
                     continue
-                r, g, b = col
-                if r >= 150 and g >= 150 and b >= 150:
-                    touches_empty = False
-                    for dx in (-1, 0, 1):
-                        for dy in (-1, 0, 1):
-                            if dx == 0 and dy == 0:
-                                continue
-                            nx, ny = x + dx, y + dy
-                            if nx < 0 or nx >= gw or ny < 0 or ny >= gh or curr[ny][nx] is None:
-                                touches_empty = True
-                                break
-                        if touches_empty:
-                            break
-                    if touches_empty:
-                        nxt[y][x] = None
-                        changed = True
-        curr = nxt
-        if not changed:
-            break
-    return curr
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < gw and 0 <= ny < gh and not visited[ny][nx]:
+                    visited[ny][nx] = True
+                    col = out[ny][nx]
+                    if col is not None and col[0] >= 130 and col[1] >= 130 and col[2] >= 130:
+                        out[ny][nx] = None
+                        stack.append((nx, ny))
+    return out
 
 
 def compute_motion_union_bbox(raw_frames, alpha_cutoff=128):
@@ -687,7 +672,7 @@ def _render_pixel_tgs_core(
 
     raw_grids = [pixelate_frame_strict_nearest(fr, gw, gh) for fr in frames]
 
-    # Зачищаем белые/светлые пиксели внешней обводки на сетке
+    # Зачищаем всю внешнюю белую обводку (любой толщины) на самой сетке через BFS
     raw_grids = [strip_external_white_fringe_on_grid(g) for g in raw_grids]
 
     if bg_mode != "off":
