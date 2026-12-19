@@ -118,7 +118,12 @@ def _render_lottie_json_to_frames(json_bytes, size=512):
     return frames, durations_ms
 
 
-def _clean_alpha_and_edge_fringe(img, alpha_cutoff=235):
+def _clean_alpha_and_edge_fringe(img, alpha_cutoff=245):
+    """
+    1) Отсекает все полупрозрачные пиксели (alpha < 245) — даже едва заметный антиалиасинг на белом ореоле.
+    2) Полностью удаляет внешнюю белую/светлую обводку стикера (обычно 4-8 пикселей на холсте 512x512)
+       снаружи тёмного контура с помощью послойного flood-fill от границы прозрачности.
+    """
     rgba = img.convert("RGBA")
     w, h = rgba.size
     raw = bytearray(rgba.tobytes())
@@ -132,22 +137,28 @@ def _clean_alpha_and_edge_fringe(img, alpha_cutoff=235):
         else:
             raw[i + 3] = 255
 
-    # 3 прохода зачистки внешней белой/серой обводки стикера (до 3 пикселей вглубь на холсте 512x512)
+    # До 10 проходов эрозии внешней белой/серой обводки (съедает любую декоративную белую рамку стикера на 512x512,
+    # останавливаясь строго на чёрном контуре, не проникая внутрь персонажа)
     curr = raw
-    for _ in range(3):
+    for _ in range(10):
         nxt = bytearray(curr)
         changed = False
-        for y in range(1, h - 1):
+        for y in range(h):
             roff = y * w * 4
-            for x in range(1, w - 1):
+            for x in range(w):
                 poff = roff + x * 4
                 if curr[poff + 3] == 0:
                     continue
                 r, g, b = curr[poff], curr[poff + 1], curr[poff + 2]
-                if r > 175 and g > 175 and b > 175:
+                # Любой светлый/серый пиксель (ореол или белая обводка стикера)
+                if r > 140 and g > 140 and b > 140:
                     touches_empty = False
-                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                        noff = ((y + dy) * w + (x + dx)) * 4
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)):
+                        nx, ny = x + dx, y + dy
+                        if nx < 0 or nx >= w or ny < 0 or ny >= h:
+                            touches_empty = True
+                            break
+                        noff = (ny * w + nx) * 4
                         if curr[noff + 3] == 0:
                             touches_empty = True
                             break
@@ -318,6 +329,10 @@ def strip_outer_background(frames, bg_mode="auto"):
 
 
 def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
+    """
+    Заполняет только строго замкнутые со всех 4 сторон (включая нижнюю границу сетки!)
+    прозрачные полости внутри контура, не трогая пространство под ногами персонажа.
+    """
     gh = len(grid)
     gw = len(grid[0])
     if gh < 4 or gw < 4:
@@ -326,30 +341,17 @@ def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
     visited = [[False] * gw for _ in range(gh)]
     stack = []
 
+    # Стартуем со всех 4 границ сетки (верх, низ, лево, право)
     for x in range(gw):
-        if grid[0][x] is None:
-            visited[0][x] = True
-            stack.append((x, 0))
+        for y in (0, gh - 1):
+            if grid[y][x] is None and not visited[y][x]:
+                visited[y][x] = True
+                stack.append((x, y))
     for y in range(gh):
         for x in (0, gw - 1):
             if grid[y][x] is None and not visited[y][x]:
                 visited[y][x] = True
                 stack.append((x, y))
-
-    for x in range(gw):
-        if grid[gh - 1][x] is None:
-            if not visited[gh - 1][x]:
-                visited[gh - 1][x] = True
-                stack.append((x, gh - 1))
-        else:
-            break
-    for x in range(gw - 1, -1, -1):
-        if grid[gh - 1][x] is None:
-            if not visited[gh - 1][x]:
-                visited[gh - 1][x] = True
-                stack.append((x, gh - 1))
-        else:
-            break
 
     while stack:
         cx, cy = stack.pop()
@@ -369,14 +371,14 @@ def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
 
 def strip_external_white_fringe_on_grid(grid):
     """
-    Удаляет любые светлые/белые пиксели (включая диагональные уголки 8-связности),
-    которые соприкасаются с прозрачным фоном (None), не проникая внутрь замкнутого контура.
+    Полностью удаляет любые светлые/белые/серые пиксели по внешнему периметру (связанные с фоном None),
+    пока не упрётся в тёмный контур или цветную заливку.
     """
     gh = len(grid)
     gw = len(grid[0])
     curr = [row[:] for row in grid]
 
-    for _ in range(2):
+    for _ in range(4):
         nxt = [row[:] for row in curr]
         changed = False
         for y in range(gh):
@@ -385,7 +387,7 @@ def strip_external_white_fringe_on_grid(grid):
                 if col is None:
                     continue
                 r, g, b = col
-                if r >= 175 and g >= 175 and b >= 175:
+                if r >= 150 and g >= 150 and b >= 150:
                     touches_empty = False
                     for dx in (-1, 0, 1):
                         for dy in (-1, 0, 1):
@@ -666,7 +668,7 @@ def _render_pixel_tgs_core(
         frames, durs = sampled_frames, sampled_durs
 
     frames = strip_outer_background(frames, bg_mode=bg_mode)
-    frames = [_clean_alpha_and_edge_fringe(fr, alpha_cutoff=235) for fr in frames]
+    frames = [_clean_alpha_and_edge_fringe(fr, alpha_cutoff=245) for fr in frames]
 
     union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=128)
     if union_bbox:
@@ -685,7 +687,7 @@ def _render_pixel_tgs_core(
 
     raw_grids = [pixelate_frame_strict_nearest(fr, gw, gh) for fr in frames]
 
-    # Зачищаем белые пиксели по внешнему периметру (включая диагональные уголки)
+    # Зачищаем белые/светлые пиксели внешней обводки на сетке
     raw_grids = [strip_external_white_fringe_on_grid(g) for g in raw_grids]
 
     if bg_mode != "off":
