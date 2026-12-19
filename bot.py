@@ -71,6 +71,9 @@ BOT_USERNAME_CACHE = None
 
 PALETTE_LABELS = {
     "orig": "Оригинал",
+    "retro_red": "Ретро-постер",
+    "sepia": "Сепия",
+    "newsprint": "Газета",
     "gb": "GameBoy",
     "pico8": "PICO-8",
     "nes": "NES",
@@ -584,7 +587,7 @@ def run_bot():
 
     print("Pixel TGS Bot started successfully!", flush=True)
     offset = 0
-    pal_order = ["orig", "gb", "pico8", "nes", "1bit"]
+    pal_order = ["orig", "retro_red", "sepia", "newsprint", "gb", "pico8", "nes", "1bit"]
     bg_order = ["auto", "strong", "off"]
 
     while True:

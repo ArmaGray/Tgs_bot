@@ -23,9 +23,29 @@ try:
 except Exception:
     HAS_RLOTTIE = False
 
-
 PRESET_PALETTES = {
     "orig": None,
+    # 1. Винтажный постер / комикс (IMG_1863): глубокий красный, кремовый, приглушённый серо-голубой, тёмно-синий контур
+    "retro_red": [
+        (16, 36, 54),
+        (196, 26, 22),
+        (106, 136, 146),
+        (236, 224, 190),
+    ],
+    # 2. Сепия / Эспрессо комикс (IMG_1862): тёмно-шоколадный, бронзово-оливковый, тёплый ванильно-кремовый
+    "sepia": [
+        (20, 14, 10),
+        (86, 52, 16),
+        (172, 152, 96),
+        (252, 248, 200),
+    ],
+    # 3. Газетная печать / растр (IMG_1861): угольно-чёрный, графитовый, тёплый бумажный бежевый
+    "newsprint": [
+        (36, 32, 28),
+        (108, 104, 96),
+        (178, 174, 162),
+        (236, 232, 218),
+    ],
     "gb": [
         (15, 56, 15),
         (48, 98, 48),
@@ -172,18 +192,26 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
 
 def strip_outer_background(frames, bg_mode="auto"):
+    """
+    Предсказуемое удаление внешнего фона:
+    - Если хотя бы в одном кадре уже есть прозрачность (стикеры WEBP/TGS/PNG) — фон НЕ трогаем.
+    - В режиме 'off' — фон НЕ трогаем.
+    - В режимах 'auto' и 'strong' — удаляем только сплошной непрозрачный фон по периметру (например, белый/чёрный квадрат).
+    """
     if not frames or bg_mode == "off":
         return frames
 
-    alpha_ext = frames[0].getchannel("A").getextrema()
-    if alpha_ext[0] < 200:
-        return frames
+    # Проверяем прозрачность ПО ВСЕМ кадрам, а не только по первому!
+    for fr in frames:
+        min_a, _ = fr.getchannel("A").getextrema()
+        if min_a < 235:
+            return frames
 
     w, h = frames[0].size
     if w < 4 or h < 4:
         return frames
 
-    tol = 32 if bg_mode == "auto" else 64
+    tol = 24 if bg_mode == "auto" else 52
     px0 = frames[0].load()
     border_samples = []
     for x in range(0, w, max(1, w // 16)):
@@ -201,7 +229,7 @@ def strip_outer_background(frames, bg_mode="auto"):
         sums[k] = (sr + r, sg + g, sb + b)
 
     best_k, best_cnt = max(bins.items(), key=lambda it: it[1])
-    if best_cnt < len(border_samples) * 0.50:
+    if best_cnt < len(border_samples) * 0.65:
         return frames
 
     sr, sg, sb = sums[best_k]
@@ -248,7 +276,7 @@ def strip_outer_background(frames, bg_mode="auto"):
     return cleaned
 
 
-def compute_motion_union_bbox(raw_frames, alpha_cutoff=150):
+def compute_motion_union_bbox(raw_frames, alpha_cutoff=185):
     union_bbox = None
     for fr in raw_frames:
         alpha = fr.getchannel("A").point(lambda a: 255 if a >= alpha_cutoff else 0)
@@ -266,7 +294,13 @@ def compute_motion_union_bbox(raw_frames, alpha_cutoff=150):
     return union_bbox
 
 
-def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=165):
+def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=210):
+    """
+    Устраняет белые/светлые пиксельные артефакты по краям на сетках > 32:
+    1) Высокий порог альфы (210 вместо 165) отсекает светлый антиалиасинг с краёв.
+    2) Если в ячейке есть как светлые, так и тёмные непрозрачные пиксели на границе с прозрачностью,
+       подавляем ложную светлую кайму, сохраняя реальную белую заливку внутри контура.
+    """
     src_w, src_h = rgba_img.size
     raw = rgba_img.tobytes()
     grid = [[None] * gw for _ in range(gh)]
@@ -303,6 +337,7 @@ def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=165):
                     total_cnt += 1
                     poff = roff + sx * 4
                     a = raw[poff + 3]
+                    # Берём только уверенно непрозрачные пиксели (a >= 210)
                     if a >= alpha_thresh:
                         opaque_cnt += 1
                         r, g, b = raw[poff], raw[poff + 1], raw[poff + 2]
@@ -314,8 +349,19 @@ def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=165):
                         else:
                             bucket_sums[bk] = (r, g, b)
 
-            if opaque_cnt == 0 or opaque_cnt * 2.2 < total_cnt:
+            # Ячейка должна быть заполнена минимум на 50%, чтобы не хватать краевой мусор
+            if opaque_cnt == 0 or opaque_cnt * 2 < total_cnt:
                 continue
+
+            # Если ячейка пограничная (есть прозрачные пиксели в блоке) и в ней есть тёмный контур,
+            # отбрасываем случайный светлый ореол по самому краю
+            if opaque_cnt < total_cnt and len(bucket_counts) > 1:
+                non_white = {
+                    bk: cnt for bk, cnt in bucket_counts.items()
+                    if not (bk[0] >= 14 and bk[1] >= 14 and bk[2] >= 14)
+                }
+                if non_white:
+                    bucket_counts = non_white
 
             best_bk, best_cnt = max(bucket_counts.items(), key=lambda it: it[1])
             sr, sg, sb = bucket_sums[best_bk]
@@ -491,7 +537,8 @@ def _fmt_num(val):
 def build_pixel_lottie_shapes(color_rects, cell_size, off_x, off_y):
     shapes = []
     sorted_items = sorted(color_rects.items(), key=lambda it: sum(w * h for _, _, w, h in it[1]), reverse=True)
-    bleed = 0.2
+    # Увеличили нахлёст (bleed) до 0.45 px, чтобы на мелких сетках 48x48 и 64x64 не было светлых щелей между пикселями
+    bleed = 0.45
 
     for col, rects in sorted_items:
         g_items = []
@@ -557,7 +604,7 @@ def _render_pixel_tgs_core(
 
     frames = strip_outer_background(frames, bg_mode=bg_mode)
 
-    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=150)
+    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=185)
     if union_bbox:
         frames = [fr.crop(union_bbox) for fr in frames]
 
