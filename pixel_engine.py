@@ -189,9 +189,14 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
 
 def strip_outer_background(frames, bg_mode="auto"):
+    """
+    Удаление внешнего фона ТОЛЬКО если картинка не имеет прозрачности
+    и залита сплошным фоном по всему периметру (85%+ совпадение углов и краёв).
+    """
     if not frames or bg_mode == "off":
         return frames
 
+    # 1. Если хотя бы на одном кадре уже есть прозрачные пиксели — фон НЕ трогаем
     for fr in frames:
         min_a, _ = fr.getchannel("A").getextrema()
         if min_a < 235:
@@ -201,8 +206,15 @@ def strip_outer_background(frames, bg_mode="auto"):
     if w < 4 or h < 4:
         return frames
 
-    tol = 24 if bg_mode == "auto" else 52
+    tol = 22 if bg_mode == "auto" else 48
     px0 = frames[0].load()
+
+    # 2. Проверяем все 4 угла: если углы не одного цвета, сплошного фона нет
+    corners = [px0[0, 0][:3], px0[w - 1, 0][:3], px0[0, h - 1][:3], px0[w - 1, h - 1][:3]]
+    c0 = corners[0]
+    if any(abs(c[0] - c0[0]) + abs(c[1] - c0[1]) + abs(c[2] - c0[2]) > tol for c in corners[1:]):
+        return frames
+
     border_samples = []
     for x in range(0, w, max(1, w // 16)):
         border_samples.append(px0[x, 0][:3])
@@ -219,7 +231,7 @@ def strip_outer_background(frames, bg_mode="auto"):
         sums[k] = (sr + r, sg + g, sb + b)
 
     best_k, best_cnt = max(bins.items(), key=lambda it: it[1])
-    if best_cnt < len(border_samples) * 0.65:
+    if best_cnt < len(border_samples) * 0.85:
         return frames
 
     sr, sg, sb = sums[best_k]
@@ -266,7 +278,7 @@ def strip_outer_background(frames, bg_mode="auto"):
     return cleaned
 
 
-def compute_motion_union_bbox(raw_frames, alpha_cutoff=185):
+def compute_motion_union_bbox(raw_frames, alpha_cutoff=195):
     union_bbox = None
     for fr in raw_frames:
         alpha = fr.getchannel("A").point(lambda a: 255 if a >= alpha_cutoff else 0)
@@ -284,11 +296,11 @@ def compute_motion_union_bbox(raw_frames, alpha_cutoff=185):
     return union_bbox
 
 
-def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=185):
+def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=195):
     """
-    Чистая пикселизация по центру ячейки и мажоритарному голосованию:
-    - Не вытягивает чёрный контур на соседние пиксели (убирает чёрные пятна у ручек и контуров).
-    - Отсекает полупрозрачный ореол антиалиасинга (alpha < 185).
+    Чистая пикселизация (Nearest + отсечка полупрозрачных краёв):
+    - Берёт цвет строго из центра ячейки, если центр непрозрачный (alpha >= 195).
+    - Исключает смешивание цветов и белый/чёрный ореол по краю обводки.
     """
     src_w, src_h = rgba_img.size
     raw = rgba_img.tobytes()
@@ -317,6 +329,13 @@ def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=185):
             x1 = max(x0 + 1, min(src_w, int((gx + 1) * scale_x)))
             cx = min(src_w - 1, (x0 + x1) >> 1)
 
+            c_off = (cy * src_w + cx) * 4
+            if raw[c_off + 3] >= alpha_thresh:
+                out_row[gx] = (raw[c_off], raw[c_off + 1], raw[c_off + 2])
+                continue
+
+            # Если центр прозрачный, проверяем заполненность ячейки:
+            # если >= 60% пикселей непрозрачны, берём самый частый цвет
             opaque_cnt = 0
             total_cnt = 0
             bucket_counts = {}
@@ -327,8 +346,7 @@ def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=185):
                 for sx in range(x0, x1):
                     total_cnt += 1
                     poff = roff + sx * 4
-                    a = raw[poff + 3]
-                    if a >= alpha_thresh:
+                    if raw[poff + 3] >= alpha_thresh:
                         opaque_cnt += 1
                         r, g, b = raw[poff], raw[poff + 1], raw[poff + 2]
                         bk = (r >> 4, g >> 4, b >> 4)
@@ -339,32 +357,14 @@ def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=185):
                         else:
                             bucket_sums[bk] = (r, g, b)
 
-            # Проверяем центральный пиксель ячейки (Nearest-поведение для тонких ручек)
-            c_off = (cy * src_w + cx) * 4
-            center_opaque = raw[c_off + 3] >= alpha_thresh
-
-            # Если центр прозрачный и меньше 55% ячейки заполнено — оставляем ячейку прозрачной!
-            if not center_opaque and opaque_cnt * 1.8 < total_cnt:
-                continue
-            if opaque_cnt == 0:
-                continue
-
-            # Если центр ячейки непрозрачный и занимает значимую долю — отдаём приоритет ему,
-            # иначе берём строго самый частый цвет в ячейке без перекоса в чёрный
-            best_bk, best_cnt = max(bucket_counts.items(), key=lambda it: it[1])
-            if center_opaque:
-                cr, cg, cb = raw[c_off], raw[c_off + 1], raw[c_off + 2]
-                cbk = (cr >> 4, cg >> 4, cb >> 4)
-                if bucket_counts.get(cbk, 0) >= best_cnt * 0.65:
-                    best_bk = cbk
-                    best_cnt = bucket_counts[cbk]
-
-            sr, sg, sb = bucket_sums[best_bk]
-            out_row[gx] = (
-                int(round(sr / best_cnt)),
-                int(round(sg / best_cnt)),
-                int(round(sb / best_cnt)),
-            )
+            if opaque_cnt > 0 and opaque_cnt * 1.65 >= total_cnt:
+                best_bk, best_cnt = max(bucket_counts.items(), key=lambda it: it[1])
+                sr, sg, sb = bucket_sums[best_bk]
+                out_row[gx] = (
+                    int(round(sr / best_cnt)),
+                    int(round(sg / best_cnt)),
+                    int(round(sb / best_cnt)),
+                )
 
     return grid
 
@@ -598,7 +598,7 @@ def _render_pixel_tgs_core(
 
     frames = strip_outer_background(frames, bg_mode=bg_mode)
 
-    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=185)
+    union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=195)
     if union_bbox:
         frames = [fr.crop(union_bbox) for fr in frames]
 
