@@ -25,21 +25,18 @@ except Exception:
 
 PRESET_PALETTES = {
     "orig": None,
-    # 1. Винтажный постер / комикс (IMG_1863): глубокий красный, кремовый, приглушённый серо-голубой, тёмно-синий контур
     "retro_red": [
         (16, 36, 54),
         (196, 26, 22),
         (106, 136, 146),
         (236, 224, 190),
     ],
-    # 2. Сепия / Эспрессо комикс (IMG_1862): тёмно-шоколадный, бронзово-оливковый, тёплый ванильно-кремовый
     "sepia": [
         (20, 14, 10),
         (86, 52, 16),
         (172, 152, 96),
         (252, 248, 200),
     ],
-    # 3. Газетная печать / растр (IMG_1861): угольно-чёрный, графитовый, тёплый бумажный бежевый
     "newsprint": [
         (36, 32, 28),
         (108, 104, 96),
@@ -192,16 +189,9 @@ def extract_frames_universal(file_bytes, orig_name="anim.gif"):
 
 
 def strip_outer_background(frames, bg_mode="auto"):
-    """
-    Предсказуемое удаление внешнего фона:
-    - Если хотя бы в одном кадре уже есть прозрачность (стикеры WEBP/TGS/PNG) — фон НЕ трогаем.
-    - В режиме 'off' — фон НЕ трогаем.
-    - В режимах 'auto' и 'strong' — удаляем только сплошной непрозрачный фон по периметру (например, белый/чёрный квадрат).
-    """
     if not frames or bg_mode == "off":
         return frames
 
-    # Проверяем прозрачность ПО ВСЕМ кадрам, а не только по первому!
     for fr in frames:
         min_a, _ = fr.getchannel("A").getextrema()
         if min_a < 235:
@@ -294,12 +284,11 @@ def compute_motion_union_bbox(raw_frames, alpha_cutoff=185):
     return union_bbox
 
 
-def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=210):
+def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=185):
     """
-    Устраняет белые/светлые пиксельные артефакты по краям на сетках > 32:
-    1) Высокий порог альфы (210 вместо 165) отсекает светлый антиалиасинг с краёв.
-    2) Если в ячейке есть как светлые, так и тёмные непрозрачные пиксели на границе с прозрачностью,
-       подавляем ложную светлую кайму, сохраняя реальную белую заливку внутри контура.
+    Чистая пикселизация по центру ячейки и мажоритарному голосованию:
+    - Не вытягивает чёрный контур на соседние пиксели (убирает чёрные пятна у ручек и контуров).
+    - Отсекает полупрозрачный ореол антиалиасинга (alpha < 185).
     """
     src_w, src_h = rgba_img.size
     raw = rgba_img.tobytes()
@@ -320,11 +309,13 @@ def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=210):
     for gy in range(gh):
         y0 = int(gy * scale_y)
         y1 = max(y0 + 1, min(src_h, int((gy + 1) * scale_y)))
+        cy = min(src_h - 1, (y0 + y1) >> 1)
         out_row = grid[gy]
 
         for gx in range(gw):
             x0 = int(gx * scale_x)
             x1 = max(x0 + 1, min(src_w, int((gx + 1) * scale_x)))
+            cx = min(src_w - 1, (x0 + x1) >> 1)
 
             opaque_cnt = 0
             total_cnt = 0
@@ -337,7 +328,6 @@ def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=210):
                     total_cnt += 1
                     poff = roff + sx * 4
                     a = raw[poff + 3]
-                    # Берём только уверенно непрозрачные пиксели (a >= 210)
                     if a >= alpha_thresh:
                         opaque_cnt += 1
                         r, g, b = raw[poff], raw[poff + 1], raw[poff + 2]
@@ -349,21 +339,26 @@ def pixelate_frame_clean(rgba_img, gw, gh, alpha_thresh=210):
                         else:
                             bucket_sums[bk] = (r, g, b)
 
-            # Ячейка должна быть заполнена минимум на 50%, чтобы не хватать краевой мусор
-            if opaque_cnt == 0 or opaque_cnt * 2 < total_cnt:
+            # Проверяем центральный пиксель ячейки (Nearest-поведение для тонких ручек)
+            c_off = (cy * src_w + cx) * 4
+            center_opaque = raw[c_off + 3] >= alpha_thresh
+
+            # Если центр прозрачный и меньше 55% ячейки заполнено — оставляем ячейку прозрачной!
+            if not center_opaque and opaque_cnt * 1.8 < total_cnt:
+                continue
+            if opaque_cnt == 0:
                 continue
 
-            # Если ячейка пограничная (есть прозрачные пиксели в блоке) и в ней есть тёмный контур,
-            # отбрасываем случайный светлый ореол по самому краю
-            if opaque_cnt < total_cnt and len(bucket_counts) > 1:
-                non_white = {
-                    bk: cnt for bk, cnt in bucket_counts.items()
-                    if not (bk[0] >= 14 and bk[1] >= 14 and bk[2] >= 14)
-                }
-                if non_white:
-                    bucket_counts = non_white
-
+            # Если центр ячейки непрозрачный и занимает значимую долю — отдаём приоритет ему,
+            # иначе берём строго самый частый цвет в ячейке без перекоса в чёрный
             best_bk, best_cnt = max(bucket_counts.items(), key=lambda it: it[1])
+            if center_opaque:
+                cr, cg, cb = raw[c_off], raw[c_off + 1], raw[c_off + 2]
+                cbk = (cr >> 4, cg >> 4, cb >> 4)
+                if bucket_counts.get(cbk, 0) >= best_cnt * 0.65:
+                    best_bk = cbk
+                    best_cnt = bucket_counts[cbk]
+
             sr, sg, sb = bucket_sums[best_bk]
             out_row[gx] = (
                 int(round(sr / best_cnt)),
@@ -537,7 +532,6 @@ def _fmt_num(val):
 def build_pixel_lottie_shapes(color_rects, cell_size, off_x, off_y):
     shapes = []
     sorted_items = sorted(color_rects.items(), key=lambda it: sum(w * h for _, _, w, h in it[1]), reverse=True)
-    # Увеличили нахлёст (bleed) до 0.45 px, чтобы на мелких сетках 48x48 и 64x64 не было светлых щелей между пикселями
     bleed = 0.45
 
     for col, rects in sorted_items:
