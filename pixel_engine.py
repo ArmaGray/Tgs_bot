@@ -118,20 +118,13 @@ def _render_lottie_json_to_frames(json_bytes, size=512):
     return frames, durations_ms
 
 
-def _clean_alpha_and_edge_fringe(img, alpha_cutoff=230):
-    """
-    1) Отсекает все полупрозрачные краевые пиксели (alpha < 230).
-    2) Заменяет оставшуюся тонкую белую/серую кайму антиалиасинга на внешней границе
-       на цвет соседнего внутреннего непрозрачного пикселя, чтобы снаружи тёмного контура
-       не торчали белые точки.
-    """
+def _clean_alpha_and_edge_fringe(img, alpha_cutoff=235):
     rgba = img.convert("RGBA")
     w, h = rgba.size
     raw = bytearray(rgba.tobytes())
 
     for i in range(0, len(raw), 4):
-        a = raw[i + 3]
-        if a < alpha_cutoff:
+        if raw[i + 3] < alpha_cutoff:
             raw[i] = 0
             raw[i + 1] = 0
             raw[i + 2] = 0
@@ -139,34 +132,36 @@ def _clean_alpha_and_edge_fringe(img, alpha_cutoff=230):
         else:
             raw[i + 3] = 255
 
-    # Убираем 1px-кайму светлого/серого мусора снаружи тёмного контура
-    cleaned = bytearray(raw)
-    for y in range(1, h - 1):
-        roff = y * w * 4
-        for x in range(1, w - 1):
-            poff = roff + x * 4
-            if raw[poff + 3] == 0:
-                continue
-            r, g, b = raw[poff], raw[poff + 1], raw[poff + 2]
-            # Если пиксель очень светлый/серый, проверяем, не стоит ли он на самом внешнем краю рядом с тёмным контуром
-            if r > 170 and g > 170 and b > 170:
-                has_transparent = False
-                dark_neighbor = None
-                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                    noff = ((y + dy) * w + (x + dx)) * 4
-                    if raw[noff + 3] == 0:
-                        has_transparent = True
-                    else:
-                        nr, ng, nb = raw[noff], raw[noff + 1], raw[noff + 2]
-                        if nr < 80 and ng < 80 and nb < 80:
-                            dark_neighbor = (nr, ng, nb)
-                if has_transparent and dark_neighbor is not None:
-                    cleaned[poff] = 0
-                    cleaned[poff + 1] = 0
-                    cleaned[poff + 2] = 0
-                    cleaned[poff + 3] = 0
+    # 3 прохода зачистки внешней белой/серой обводки стикера (до 3 пикселей вглубь на холсте 512x512)
+    curr = raw
+    for _ in range(3):
+        nxt = bytearray(curr)
+        changed = False
+        for y in range(1, h - 1):
+            roff = y * w * 4
+            for x in range(1, w - 1):
+                poff = roff + x * 4
+                if curr[poff + 3] == 0:
+                    continue
+                r, g, b = curr[poff], curr[poff + 1], curr[poff + 2]
+                if r > 175 and g > 175 and b > 175:
+                    touches_empty = False
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        noff = ((y + dy) * w + (x + dx)) * 4
+                        if curr[noff + 3] == 0:
+                            touches_empty = True
+                            break
+                    if touches_empty:
+                        nxt[poff] = 0
+                        nxt[poff + 1] = 0
+                        nxt[poff + 2] = 0
+                        nxt[poff + 3] = 0
+                        changed = True
+        curr = nxt
+        if not changed:
+            break
 
-    return Image.frombytes("RGBA", (w, h), bytes(cleaned))
+    return Image.frombytes("RGBA", (w, h), bytes(curr))
 
 
 def extract_frames_universal(file_bytes, orig_name="anim.gif"):
@@ -374,36 +369,41 @@ def fill_enclosed_white_body_if_missing(grid, body_color=(255, 255, 255)):
 
 def strip_external_white_fringe_on_grid(grid):
     """
-    Удаляет одиночные/краевые белые/светлые пиксели, которые граничат одновременно
-    с прозрачным фоном (None) и с тёмным контуром. Это на 100% убирает белые точки
-    по краям персонажа, не затрагивая внутреннюю белую заливку.
+    Удаляет любые светлые/белые пиксели (включая диагональные уголки 8-связности),
+    которые соприкасаются с прозрачным фоном (None), не проникая внутрь замкнутого контура.
     """
     gh = len(grid)
     gw = len(grid[0])
-    out = [row[:] for row in grid]
+    curr = [row[:] for row in grid]
 
-    for y in range(gh):
-        for x in range(gw):
-            col = grid[y][x]
-            if col is None:
-                continue
-            r, g, b = col
-            if r >= 185 and g >= 185 and b >= 185:
-                touches_empty = False
-                touches_dark = False
-                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                    nx, ny = x + dx, y + dy
-                    if nx < 0 or nx >= gw or ny < 0 or ny >= gh:
-                        touches_empty = True
-                    else:
-                        nc = grid[ny][nx]
-                        if nc is None:
-                            touches_empty = True
-                        elif nc[0] < 75 and nc[1] < 75 and nc[2] < 75:
-                            touches_dark = True
-                if touches_empty and touches_dark:
-                    out[y][x] = None
-    return out
+    for _ in range(2):
+        nxt = [row[:] for row in curr]
+        changed = False
+        for y in range(gh):
+            for x in range(gw):
+                col = curr[y][x]
+                if col is None:
+                    continue
+                r, g, b = col
+                if r >= 175 and g >= 175 and b >= 175:
+                    touches_empty = False
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            if dx == 0 and dy == 0:
+                                continue
+                            nx, ny = x + dx, y + dy
+                            if nx < 0 or nx >= gw or ny < 0 or ny >= gh or curr[ny][nx] is None:
+                                touches_empty = True
+                                break
+                        if touches_empty:
+                            break
+                    if touches_empty:
+                        nxt[y][x] = None
+                        changed = True
+        curr = nxt
+        if not changed:
+            break
+    return curr
 
 
 def compute_motion_union_bbox(raw_frames, alpha_cutoff=128):
@@ -666,7 +666,7 @@ def _render_pixel_tgs_core(
         frames, durs = sampled_frames, sampled_durs
 
     frames = strip_outer_background(frames, bg_mode=bg_mode)
-    frames = [_clean_alpha_and_edge_fringe(fr, alpha_cutoff=230) for fr in frames]
+    frames = [_clean_alpha_and_edge_fringe(fr, alpha_cutoff=235) for fr in frames]
 
     union_bbox = compute_motion_union_bbox(frames, alpha_cutoff=128)
     if union_bbox:
@@ -685,7 +685,7 @@ def _render_pixel_tgs_core(
 
     raw_grids = [pixelate_frame_strict_nearest(fr, gw, gh) for fr in frames]
 
-    # Зачищаем одиночные белые/светлые точки снаружи тёмного контура
+    # Зачищаем белые пиксели по внешнему периметру (включая диагональные уголки)
     raw_grids = [strip_external_white_fringe_on_grid(g) for g in raw_grids]
 
     if bg_mode != "off":
