@@ -1,6 +1,9 @@
 import gzip
 import io
 import json
+import os
+import subprocess
+import tempfile
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -163,6 +166,128 @@ def crop_gif_bytes(data: bytes) -> bytes:
         transparency=255,
     )
     return out.getvalue()
+
+
+def _get_ffmpeg_bin() -> str:
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
+def _decode_webm_frames(webm_bytes: bytes) -> Tuple[List[Image.Image], float]:
+    """Decode WebM with alpha channel (libvpx-vp9) into RGBA PIL frames using ffmpeg."""
+    ffmpeg_bin = _get_ffmpeg_bin()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_path = os.path.join(tmpdir, "input.webm")
+        out_pattern = os.path.join(tmpdir, "frame_%04d.png")
+        with open(in_path, "wb") as f:
+            f.write(webm_bytes)
+
+        probe_cmd = [ffmpeg_bin, "-i", in_path]
+        probe_res = subprocess.run(probe_cmd, capture_output=True, text=True)
+        fps = 30.0
+        for token in probe_res.stderr.split(","):
+            if "fps" in token:
+                parts = token.strip().split()
+                try:
+                    fps = float(parts[0])
+                except Exception:
+                    pass
+                break
+
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-c:v", "libvpx-vp9",
+            "-i", in_path,
+            "-pix_fmt", "rgba",
+            out_pattern,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            fallback_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i", in_path,
+                "-pix_fmt", "rgba",
+                out_pattern,
+            ]
+            res2 = subprocess.run(fallback_cmd, capture_output=True, text=True)
+            if res2.returncode != 0:
+                raise RuntimeError(f"FFmpeg decode failed: {res2.stderr[-300:]}")
+
+        frame_files = sorted(f for f in os.listdir(tmpdir) if f.startswith("frame_") and f.endswith(".png"))
+        frames: List[Image.Image] = []
+        for fn in frame_files:
+            with Image.open(os.path.join(tmpdir, fn)) as im:
+                frames.append(im.convert("RGBA"))
+
+        if not frames:
+            raise ValueError("No frames decoded from WebM")
+        return frames, max(1.0, min(30.0, fps))
+
+
+def _encode_webm_512(frames: List[Image.Image], fps: float, max_bytes: int = 250000) -> bytes:
+    """Encode RGBA 512x512 frames into Telegram-compliant transparent VP9 WebM (<= 3s, <= 256 KB)."""
+    ffmpeg_bin = _get_ffmpeg_bin()
+
+    target_fps = min(30.0, max(10.0, fps))
+    duration = len(frames) / target_fps
+    if duration > 2.95:
+        max_frames = max(1, int(round(2.95 * target_fps)))
+        step = len(frames) / float(max_frames)
+        frames = [frames[min(len(frames) - 1, int(round(i * step)))] for i in range(max_frames)]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for idx, frame in enumerate(frames, start=1):
+            frame.save(os.path.join(tmpdir, f"f_{idx:04d}.png"), format="PNG")
+
+        in_pattern = os.path.join(tmpdir, "f_%04d.png")
+        out_path = os.path.join(tmpdir, "out.webm")
+
+        for crf, bitrate in (("32", "350k"), ("38", "220k"), ("44", "140k"), ("50", "90k")):
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-framerate", f"{target_fps:.2f}",
+                "-i", in_pattern,
+                "-c:v", "libvpx-vp9",
+                "-pix_fmt", "yuva420p",
+                "-crf", crf,
+                "-b:v", bitrate,
+                "-auto-alt-ref", "0",
+                "-an",
+                "-t", "2.95",
+                out_path,
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and os.path.exists(out_path):
+                with open(out_path, "rb") as f:
+                    data = f.read()
+                if len(data) <= max_bytes:
+                    return data
+
+        if os.path.exists(out_path):
+            with open(out_path, "rb") as f:
+                return f.read()
+        raise RuntimeError("FFmpeg WebM encoding failed")
+
+
+def crop_webm_bytes(data: bytes) -> bytes:
+    """Crop WebM video sticker to edges (512x512) preserving full motion amplitude and transparency."""
+    frames, fps = _decode_webm_frames(data)
+    union_bbox = compute_union_bbox(frames)
+    if union_bbox is None:
+        union_bbox = (0, 0, frames[0].width, frames[0].height)
+
+    has_alpha = any(np.any(np.array(f)[:, :, 3] < 250) for f in frames)
+    fitted = [
+        fit_frame_to_512(f, union_bbox, CANVAS_SIZE, remove_solid_bg=not has_alpha)
+        for f in frames
+    ]
+    return _encode_webm_512(fitted, fps=fps)
 
 
 def gif_to_tgs_512(gif_bytes: bytes, max_bytes: int = 63500) -> bytes:

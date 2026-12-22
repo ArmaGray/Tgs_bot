@@ -1,5 +1,4 @@
 import asyncio
-import gzip
 import io
 import json
 import logging
@@ -11,13 +10,11 @@ import urllib.request
 import zipfile
 from typing import Dict, List, Optional, Tuple
 
-from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramConflictError, TelegramRetryAfter
-from aiogram.filters import Command, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.filters import CommandStart
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
@@ -26,929 +23,844 @@ from aiogram.types import (
     InputSticker,
     Message,
 )
-from PIL import Image
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import web
 
 from crop_engine import (
     crop_gif_bytes,
     crop_static_image_bytes,
     crop_tgs_or_json_bytes,
+    crop_webm_bytes,
     gif_to_tgs_512,
 )
+from pixel_engine import convert_any_to_pixel_tgs
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-WEBHOOK_HOST = (
-    os.getenv("RENDER_EXTERNAL_URL", "").strip()
-    or os.getenv("WEBHOOK_HOST", "").strip()
-    or os.getenv("SELF_URL", "").strip()
-)
-WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook").strip()
-PORT = int(os.getenv("PORT", "10000"))
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required")
 
-ALLOWED_IDS_RAW = (
-    os.getenv("ALLOWED_USER_IDS", "").strip()
-    or os.getenv("ALLOWED_USERS", "473133388,6829293240").strip()
-)
-ALLOWED_USER_IDS = {
-    int(uid.strip()) for uid in ALLOWED_IDS_RAW.split(",") if uid.strip().isdigit()
-}
+DEFAULT_ALLOWED = {473133388, 6829293240}
+env_users = os.environ.get("ALLOWED_USERS", "").strip()
+if env_users:
+    for uid in env_users.split(","):
+        uid = uid.strip()
+        if uid.isdigit():
+            DEFAULT_ALLOWED.add(int(uid))
+ALLOWED_USERS = DEFAULT_ALLOWED
 
-PACK_LINK_RE = re.compile(
+RENDER_EXTERNAL_URL = (
+    os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    or os.environ.get("SELF_URL", "").strip()
+).rstrip("/")
+PORT = int(os.environ.get("PORT", "10000"))
+WEBHOOK_PATH = f"/webhook/{BOT_TOKEN.split(':')[0]}"
+
+PACK_URL_RE = re.compile(
     r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?:addstickers|addemoji)/([A-Za-z0-9_]+)",
     re.IGNORECASE,
 )
 
-MAX_EMOJI_PER_SET = 200
-MAX_STICKERS_PER_SET = 120
-DEFAULT_EMOJIS = ["✨"]
+PALETTE_LABELS = {
+    "orig": "Оригинал",
+    "retro_red": "Ретро-постер",
+    "sepia": "Сепия",
+    "newsprint": "Газета",
+    "gb": "GameBoy",
+    "pico8": "PICO-8",
+    "nes": "NES",
+    "1bit": "1-Bit Ч/Б",
+}
 
-router = Router()
+BG_LABELS = {
+    "auto": "Фон: Авто",
+    "strong": "Фон: Сильно",
+    "off": "Фон: Выкл",
+}
+
+USER_STATE: Dict[int, dict] = {}
 PENDING_BATCHES: Dict[int, dict] = {}
+BOT_USERNAME_CACHE: Optional[str] = None
+PROCESS_SEMAPHORE = asyncio.Semaphore(2)
 
 
-class BotStates(StatesGroup):
-    waiting_crop_input = State()
-    waiting_pack_title = State()
+def get_user_state(uid: int) -> dict:
+    if uid not in USER_STATE:
+        USER_STATE[uid] = {
+            "mode": "crop",  # "crop" | "pixel"
+            "grid": 24,
+            "palette": "orig",
+            "dither": False,
+            "outline": False,
+            "speed": 1.0,
+            "bg": "auto",
+            "last_file": None,
+            "last_name": "sticker.gif",
+        }
+    return USER_STATE[uid]
 
 
-def is_allowed(user_id: Optional[int]) -> bool:
-    if not ALLOWED_USER_IDS:
-        return True
-    return user_id in ALLOWED_USER_IDS
+def build_main_keyboard(state: dict) -> InlineKeyboardMarkup:
+    mode = state.get("mode", "crop")
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"{'✅ ' if mode == 'crop' else ''}✂️ Обрезка 512×512 (TGS / JSON / PNG / JPEG / GIF / WEBM)",
+                callback_data="cfg:mode:crop",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"{'✅ ' if mode == 'pixel' else ''}🎨 Пиксель-арт конвертер в TGS (512×512)",
+                callback_data="cfg:mode:pixel",
+            )
+        ],
+    ]
+
+    if mode == "pixel":
+        g = state["grid"]
+        pal = state["palette"]
+        dith = state["dither"]
+        out = state["outline"]
+        spd = state["speed"]
+        bg = state["bg"]
+
+        rows.extend([
+            [
+                InlineKeyboardButton(text=f"{'✅ ' if g == 12 else ''}12×12", callback_data="cfg:grid:12"),
+                InlineKeyboardButton(text=f"{'✅ ' if g == 16 else ''}16×16", callback_data="cfg:grid:16"),
+                InlineKeyboardButton(text=f"{'✅ ' if g == 24 else ''}24×24", callback_data="cfg:grid:24"),
+            ],
+            [
+                InlineKeyboardButton(text=f"{'✅ ' if g == 32 else ''}32×32", callback_data="cfg:grid:32"),
+                InlineKeyboardButton(text=f"{'✅ ' if g == 48 else ''}48×48", callback_data="cfg:grid:48"),
+                InlineKeyboardButton(text=f"{'✅ ' if g == 64 else ''}64×64", callback_data="cfg:grid:64"),
+            ],
+            [
+                InlineKeyboardButton(text=f"🎨 {PALETTE_LABELS.get(pal, 'Оригинал')}", callback_data="cfg:pal:next"),
+                InlineKeyboardButton(text=f"{'✅' if dith else '⬜'} Дизеринг", callback_data=f"cfg:dither:{0 if dith else 1}"),
+            ],
+            [
+                InlineKeyboardButton(text=f"{'✅' if out else '⬜'} Контур 1px", callback_data=f"cfg:outline:{0 if out else 1}"),
+                InlineKeyboardButton(text=f"🧹 {BG_LABELS.get(bg, 'Фон: Авто')}", callback_data="cfg:bg:next"),
+            ],
+            [
+                InlineKeyboardButton(text=f"{'✅ ' if spd == 0.5 else ''}0.5x", callback_data="cfg:speed:0.5"),
+                InlineKeyboardButton(text=f"{'✅ ' if spd == 1.0 else ''}1x", callback_data="cfg:speed:1.0"),
+                InlineKeyboardButton(text=f"{'✅ ' if spd == 1.5 else ''}1.5x", callback_data="cfg:speed:1.5"),
+                InlineKeyboardButton(text=f"{'✅ ' if spd == 2.0 else ''}2x", callback_data="cfg:speed:2.0"),
+            ],
+        ])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def main_menu_kb() -> InlineKeyboardMarkup:
+def build_batch_action_keyboard(total_items: int) -> InlineKeyboardMarkup:
+    emoji_packs = (total_items + 199) // 200
+    sticker_packs = (total_items + 119) // 120
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✂️ Обрезка 512×512 (TGS / JSON / PNG / JPEG / GIF / ZIP / Пак)",
-                    callback_data="mode_crop",
+                    text=f"😀 Создать эмодзи-пак 512×512 ({emoji_packs} шт.)",
+                    callback_data="batch:make:custom_emoji",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="🎨 Пиксель-арт конвертер в TGS (512×512)",
-                    callback_data="mode_pixel",
+                    text=f"🖼 Создать стикерпак 512×512 ({sticker_packs} шт.)",
+                    callback_data="batch:make:regular",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📦 Скачать ZIP-архив 512×512",
+                    callback_data="batch:zip",
                 )
             ],
         ]
     )
 
 
-def batch_action_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="😀 Создать эмодзи-пак(и) 512×512",
-                    callback_data="batch_make:custom_emoji",
-                ),
-                InlineKeyboardButton(
-                    text="🖼 Создать стикерпак(и) 512×512",
-                    callback_data="batch_make:regular",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📦 Просто скачать ZIP-архив 512×512",
-                    callback_data="batch_make:zip",
-                )
-            ],
-        ]
+def format_welcome_text(state: dict) -> str:
+    mode = state.get("mode", "crop")
+    if mode == "crop":
+        return (
+            "✂️ <b>Режим: Обрезка до краёв 512×512</b>\n\n"
+            "Обрезаю до краёв <b>512×512</b> с учётом всей амплитуды движения и сразу собираю из них наборы "
+            "стикеров или эмодзи (512×512).\n\n"
+            "Отправь мне:\n"
+            "• Архив <code>.zip</code> с файлами (<code>.tgs</code>, <code>.json</code>, <code>.png</code>, <code>.jpg</code>/<code>.jpeg</code>, <code>.gif</code>, <code>.webm</code>)\n"
+            "• Ссылку на существующий стикерпак или эмодзи-пак (<code>t.me/addstickers/...</code> или <code>t.me/addemoji/...</code>)\n"
+            "• Или одиночный файл / стикер (<code>.tgs</code>, <code>.json</code>, <code>.png</code>, <code>.jpeg</code>, <code>.gif</code>, <code>.webm</code>)"
+        )
+    return (
+        "🎨 <b>Режим: Пиксель-арт конвертер в TGS (512×512)</b>\n\n"
+        "• Отправь файл или стикер (PNG, GIF, WEBP, JPG, MP4, WEBM, SVG, JSON, TGS) — сделаю пиксельный <b>.TGS</b>.\n"
+        "• Отправь <code>.zip</code> — соберу пиксельный эмодзи-пак 512×512."
     )
 
 
-def _natural_key(name: str):
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+def _crop_one_for_batch(raw_bytes: bytes, filename: str) -> Tuple[str, bytes, str, bytes]:
+    """
+    Crop a single file to 512x512 with motion amplitude.
+    Returns (zip_entry_name, zip_entry_bytes, tg_sticker_format, tg_upload_bytes).
+    tg_sticker_format is one of: 'animated' (.tgs), 'video' (.webm), 'static' (.png).
+    """
+    ext = os.path.splitext(filename)[1].lower()
+    stem = os.path.splitext(os.path.basename(filename))[0] or "item"
+
+    if ext == ".tgs" or raw_bytes[:2] == b"\x1f\x8b":
+        tgs_bytes, _ = crop_tgs_or_json_bytes(raw_bytes, is_tgs=True)
+        return f"{stem}.tgs", tgs_bytes, "animated", tgs_bytes
+
+    if ext == ".json" or raw_bytes.lstrip()[:1] == b"{":
+        tgs_bytes, json_bytes = crop_tgs_or_json_bytes(raw_bytes, is_tgs=False)
+        return f"{stem}.json", json_bytes, "animated", tgs_bytes
+
+    if ext == ".webm":
+        webm_bytes = crop_webm_bytes(raw_bytes)
+        return f"{stem}.webm", webm_bytes, "video", webm_bytes
+
+    if ext == ".gif":
+        gif_bytes = crop_gif_bytes(raw_bytes)
+        tgs_bytes = gif_to_tgs_512(raw_bytes)
+        return f"{stem}.gif", gif_bytes, "animated", tgs_bytes
+
+    png_bytes = crop_static_image_bytes(raw_bytes, out_format="PNG")
+    return f"{stem}.png", png_bytes, "static", png_bytes
 
 
-def _random_suffix(length: int = 6) -> str:
-    return "".join(random.choices(string.ascii_lowercase + string.digits, k=length))
+def _build_zip_volumes(items: List[Tuple[str, bytes]], base_name: str, max_bytes: int = 47 * 1024 * 1024) -> List[Tuple[str, bytes]]:
+    volumes: List[Tuple[str, bytes]] = []
+    cur_buf = io.BytesIO()
+    cur_zf = zipfile.ZipFile(cur_buf, "w", compression=zipfile.ZIP_DEFLATED)
+    cur_size = 0
+    part = 1
+
+    for fname, fbytes in items:
+        if cur_size > 0 and cur_size + len(fbytes) > max_bytes:
+            cur_zf.close()
+            volumes.append((f"{base_name}_part{part}.zip", cur_buf.getvalue()))
+            part += 1
+            cur_buf = io.BytesIO()
+            cur_zf = zipfile.ZipFile(cur_buf, "w", compression=zipfile.ZIP_DEFLATED)
+            cur_size = 0
+
+        cur_zf.writestr(fname, fbytes)
+        cur_size += len(fbytes)
+
+    cur_zf.close()
+    final_name = f"{base_name}.zip" if part == 1 else f"{base_name}_part{part}.zip"
+    volumes.append((final_name, cur_buf.getvalue()))
+    return volumes
 
 
-# ==========================================
-# PIXEL-ART TO TGS ENGINE (PRESERVED)
-# ==========================================
-def pixel_image_to_tgs(image_bytes: bytes) -> bytes:
-    """Convert pixel-art PNG/JPEG/GIF into crisp 512x512 vector TGS."""
-    with Image.open(io.BytesIO(image_bytes)) as im:
-        frames_rgba: List[Image.Image] = []
-        durations: List[int] = []
-        try:
-            while True:
-                frames_rgba.append(im.convert("RGBA"))
-                durations.append(int(im.info.get("duration", 100) or 100))
-                im.seek(im.tell() + 1)
-        except EOFError:
-            pass
-
-    if not frames_rgba:
-        raise ValueError("No frames found")
-
-    w, h = frames_rgba[0].size
-    scale = min(512.0 / w, 512.0 / h)
-    px_w = round(w * scale, 3)
-    px_h = round(h * scale, 3)
-    off_x = round((512.0 - px_w) / 2.0, 3)
-    off_y = round((512.0 - px_h) / 2.0, 3)
-
-    step_x = px_w / w
-    step_y = px_h / h
-
-    fps = 30
-    layers = []
-    cur_frame = 0
-
-    for f_idx, frame in enumerate(frames_rgba):
-        dur_ms = durations[f_idx] if f_idx < len(durations) else 100
-        dur_frames = max(1, round((dur_ms / 1000.0) * fps))
-        ip = cur_frame
-        op = cur_frame + dur_frames
-        cur_frame = op
-
-        arr = frame.load()
-        color_rects: Dict[Tuple[int, int, int, int], List[Tuple[int, int, int, int]]] = {}
-
-        for y in range(h):
-            x = 0
-            while x < w:
-                r, g, b, a = arr[x, y]
-                if a < 16:
-                    x += 1
-                    continue
-                run_start = x
-                while x < w and arr[x, y] == (r, g, b, a):
-                    x += 1
-                color_rects.setdefault((r, g, b, a), []).append((run_start, y, x - run_start, 1))
-
-        shapes = []
-        for (r, g, b, a), rects in color_rects.items():
-            group_items = []
-            for rx, ry, rw, rh in rects:
-                sw = round(rw * step_x, 2)
-                sh = round(rh * step_y, 2)
-                cx = round(off_x + (rx + rw / 2.0) * step_x, 2)
-                cy = round(off_y + (ry + rh / 2.0) * step_y, 2)
-                group_items.append(
-                    {
-                        "ty": "rc",
-                        "d": 1,
-                        "s": {"a": 0, "k": [sw, sh]},
-                        "p": {"a": 0, "k": [cx, cy]},
-                        "r": {"a": 0, "k": 0},
-                    }
-                )
-            group_items.append(
-                {
-                    "ty": "fl",
-                    "c": {"a": 0, "k": [round(r / 255.0, 4), round(g / 255.0, 4), round(b / 255.0, 4), 1]},
-                    "o": {"a": 0, "k": round((a / 255.0) * 100.0, 2)},
-                    "r": 1,
-                }
-            )
-            group_items.append(
-                {
-                    "ty": "tr",
-                    "p": {"a": 0, "k": [0, 0]},
-                    "a": {"a": 0, "k": [0, 0]},
-                    "s": {"a": 0, "k": [100, 100]},
-                    "r": {"a": 0, "k": 0},
-                    "o": {"a": 0, "k": 100},
-                }
-            )
-            shapes.append({"ty": "gr", "it": group_items})
-
-        layers.append(
-            {
-                "ddd": 0,
-                "ind": f_idx + 1,
-                "ty": 4,
-                "nm": f"frame_{f_idx}",
-                "sr": 1,
-                "ks": {
-                    "o": {"a": 0, "k": 100},
-                    "r": {"a": 0, "k": 0},
-                    "p": {"a": 0, "k": [0, 0, 0]},
-                    "a": {"a": 0, "k": [0, 0, 0]},
-                    "s": {"a": 0, "k": [100, 100, 100]},
-                },
-                "ao": 0,
-                "shapes": shapes,
-                "ip": ip,
-                "op": op,
-                "st": ip,
-                "bm": 0,
-            }
-        )
-
-    if cur_frame == 0:
-        cur_frame = 1
-
-    lottie = {
-        "v": "5.5.2",
-        "fr": fps,
-        "ip": 0,
-        "op": cur_frame,
-        "w": 512,
-        "h": 512,
-        "nm": "PixelTGS",
-        "ddd": 0,
-        "assets": [],
-        "layers": layers,
-        "tgs": 1,
-    }
-    raw = json.dumps(lottie, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return gzip.compress(raw, compresslevel=9)
+async def get_bot_username(bot: Bot) -> str:
+    global BOT_USERNAME_CACHE
+    if BOT_USERNAME_CACHE:
+        return BOT_USERNAME_CACHE
+    me = await bot.get_me()
+    BOT_USERNAME_CACHE = me.username
+    return BOT_USERNAME_CACHE
 
 
-# ==========================================
-# CROP & PACK PREPARATION HELPERS
-# ==========================================
-PreparedItem = Tuple[str, bytes, str]
-
-
-def prepare_single_item_for_pack(filename: str, data: bytes) -> PreparedItem:
-    base, ext = os.path.splitext(filename)
-    ext_low = ext.lower()
-
-    if ext_low == ".tgs":
-        tgs_bytes, _ = crop_tgs_or_json_bytes(data, is_tgs=True)
-        return f"{base}_512.tgs", tgs_bytes, "animated"
-
-    if ext_low == ".json":
-        tgs_bytes, _ = crop_tgs_or_json_bytes(data, is_tgs=False)
-        return f"{base}_512.tgs", tgs_bytes, "animated"
-
-    if ext_low == ".gif":
-        tgs_bytes = gif_to_tgs_512(data)
-        return f"{base}_512.tgs", tgs_bytes, "animated"
-
-    if ext_low in {".png", ".jpg", ".jpeg", ".webp"}:
-        png_bytes = crop_static_image_bytes(data, out_format="PNG")
-        return f"{base}_512.png", png_bytes, "static"
-
-    raise ValueError(f"Unsupported format: {ext_low}")
-
-
-def prepare_zip_items(zip_bytes: bytes) -> Tuple[List[PreparedItem], List[str]]:
-    supported_exts = {".tgs", ".json", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
-    items: List[PreparedItem] = []
-    errors: List[str] = []
-
-    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zin:
-        entries = sorted(
-            [
-                info
-                for info in zin.infolist()
-                if not info.is_dir()
-                and not os.path.basename(info.filename).startswith(".")
-                and "__MACOSX" not in info.filename
-            ],
-            key=lambda i: _natural_key(i.filename),
-        )
-
-        for info in entries:
-            fname = os.path.basename(info.filename)
-            _, ext = os.path.splitext(fname)
-            if ext.lower() not in supported_exts:
-                continue
-
-            raw = zin.read(info.filename)
-            try:
-                item = prepare_single_item_for_pack(fname, raw)
-                items.append(item)
-            except Exception as exc:
-                logger.warning("Failed cropping %s in ZIP: %s", fname, exc)
-                errors.append(f"{fname}: {exc}")
-
-    return items, errors
-
-
-def build_zip_from_items(items: List[PreparedItem]) -> bytes:
-    out_buf = io.BytesIO()
-    with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        used_names = set()
-        for out_name, out_data, _ in items:
-            unique_name = out_name
-            counter = 2
-            while unique_name in used_names:
-                b, e = os.path.splitext(out_name)
-                unique_name = f"{b}_{counter}{e}"
-                counter += 1
-            used_names.add(unique_name)
-            zout.writestr(unique_name, out_data)
-    return out_buf.getvalue()
-
-
-async def download_tg_file(bot: Bot, file_id: str) -> bytes:
+async def download_file_bytes(bot: Bot, file_id: str) -> bytes:
     tg_file = await bot.get_file(file_id)
     buf = io.BytesIO()
     await bot.download_file(tg_file.file_path, destination=buf)
     return buf.getvalue()
 
 
-async def prepare_pack_link_items(
-    bot: Bot, pack_name: str
-) -> Tuple[List[PreparedItem], int, List[str]]:
-    sticker_set = await bot.get_sticker_set(pack_name)
-    stickers = sticker_set.stickers
-    items: List[PreparedItem] = []
-    skipped_video = 0
-    errors: List[str] = []
-
-    for idx, st in enumerate(stickers, start=1):
-        if st.is_video:
-            skipped_video += 1
-            continue
-
-        try:
-            raw = await download_tg_file(bot, st.file_id)
-            if st.is_animated:
-                tgs_bytes, _ = await asyncio.to_thread(crop_tgs_or_json_bytes, raw, True)
-                items.append((f"{idx:03d}_{pack_name}.tgs", tgs_bytes, "animated"))
-            else:
-                png_bytes = await asyncio.to_thread(crop_static_image_bytes, raw, "PNG")
-                items.append((f"{idx:03d}_{pack_name}.png", png_bytes, "static"))
-        except Exception as exc:
-            logger.warning("Failed sticker #%d in %s: %s", idx, pack_name, exc)
-            errors.append(f"#{idx}: {exc}")
-
-    return items, skipped_video, errors
-
-
-# ==========================================
-# TELEGRAM SET CREATOR (WITH AUTO-SPLITTING)
-# ==========================================
-async def _tg_call_with_retry(coro_factory):
-    for attempt in range(5):
+async def safe_tg_call(coro_factory, max_retries: int = 6):
+    for attempt in range(max_retries):
         try:
             return await coro_factory()
         except TelegramRetryAfter as e:
-            wait_sec = float(e.retry_after) + 1.0
-            logger.warning("FloodWait %ss on attempt %d", wait_sec, attempt + 1)
+            wait_sec = float(e.retry_after) + 1.5
+            logger.warning(f"Flood control: sleeping {wait_sec}s...")
             await asyncio.sleep(wait_sec)
-    return await coro_factory()
+        except Exception:
+            if attempt == max_retries - 1:
+                raise
+            await asyncio.sleep(1.5 * (attempt + 1))
 
 
-async def create_telegram_sets_from_items(
+async def create_telegram_packs_from_batch(
     bot: Bot,
-    user_id: int,
-    items: List[PreparedItem],
-    sticker_type: str,
+    uid: int,
+    batch_items: List[Tuple[str, bytes, str, bytes]],
     base_title: str,
+    sticker_type: str,  # "custom_emoji" | "regular"
     status_msg: Message,
 ) -> List[Tuple[str, str, int]]:
-    me = await bot.get_me()
-    bot_username = me.username
-
-    per_set_limit = MAX_EMOJI_PER_SET if sticker_type == "custom_emoji" else MAX_STICKERS_PER_SET
-    chunks = [items[i : i + per_set_limit] for i in range(0, len(items), per_set_limit)]
-    total_parts = len(chunks)
-
-    created_sets: List[Tuple[str, str, int]] = []
-    prefix = "emj" if sticker_type == "custom_emoji" else "stk"
+    bot_username = await get_bot_username(bot)
+    chunk_size = 200 if sticker_type == "custom_emoji" else 120
+    chunks = [batch_items[i : i + chunk_size] for i in range(0, len(batch_items), chunk_size)]
+    created: List[Tuple[str, str, int]] = []
+    emoji_list = ["✨"]
 
     for part_idx, chunk in enumerate(chunks, start=1):
-        short_name = f"{prefix}_{_random_suffix(6)}_p{part_idx}_by_{bot_username}"
-        if total_parts == 1:
-            part_title = f"{base_title} (@{bot_username})"[:64]
-        else:
-            part_title = f"{base_title} #{part_idx}/{total_parts} (@{bot_username})"[:64]
+        rand_suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=6))
+        prefix = "em" if sticker_type == "custom_emoji" else "st"
+        pack_name = f"{prefix}_{rand_suffix}_p{part_idx}_by_{bot_username}"
+        raw_title = base_title if len(chunks) == 1 else f"{base_title} #{part_idx}/{len(chunks)}"
+        pack_title = f"{raw_title} (@{bot_username})"[:64]
 
-        first_fname, first_bytes, first_fmt = chunk[0]
-        first_sticker = InputSticker(
-            sticker=BufferedInputFile(first_bytes, filename=first_fname),
+        first_zip_name, _, first_fmt, first_bytes = chunk[0]
+        ext_map = {"animated": "sticker.tgs", "video": "sticker.webm", "static": "sticker.png"}
+        first_input = InputSticker(
+            sticker=BufferedInputFile(first_bytes, filename=ext_map.get(first_fmt, first_zip_name)),
             format=first_fmt,
-            emoji_list=DEFAULT_EMOJIS,
+            emoji_list=emoji_list,
         )
 
-        await status_msg.edit_text(
-            f"🚀 Создаю набор {part_idx}/{total_parts}: «{part_title}» (1/{len(chunk)})..."
-        )
-
-        await _tg_call_with_retry(
+        await safe_tg_call(
             lambda: bot.create_new_sticker_set(
-                user_id=user_id,
-                name=short_name,
-                title=part_title,
-                stickers=[first_sticker],
+                user_id=uid,
+                name=pack_name,
+                title=pack_title,
+                stickers=[first_input],
                 sticker_type=sticker_type,
             )
         )
 
-        for idx, (fname, fbytes, fmt) in enumerate(chunk[1:], start=2):
-            inp_sticker = InputSticker(
-                sticker=BufferedInputFile(fbytes, filename=fname),
+        for idx, (zname, _, fmt, up_bytes) in enumerate(chunk[1:], start=2):
+            stk_input = InputSticker(
+                sticker=BufferedInputFile(up_bytes, filename=ext_map.get(fmt, zname)),
                 format=fmt,
-                emoji_list=DEFAULT_EMOJIS,
+                emoji_list=emoji_list,
             )
-            await _tg_call_with_retry(
-                lambda s=inp_sticker: bot.add_sticker_to_set(
-                    user_id=user_id,
-                    name=short_name,
-                    sticker=s,
+            await safe_tg_call(
+                lambda: bot.add_sticker_to_set(
+                    user_id=uid,
+                    name=pack_name,
+                    sticker=stk_input,
                 )
             )
             if idx % 15 == 0 or idx == len(chunk):
                 try:
                     await status_msg.edit_text(
-                        f"📥 Набор {part_idx}/{total_parts} «{part_title}»: загружено {idx}/{len(chunk)}..."
+                        f"📥 Создаю набор <b>{part_idx}/{len(chunks)}</b>: добавлено <b>{idx}</b> из {len(chunk)}...",
+                        parse_mode=ParseMode.HTML,
                     )
                 except Exception:
                     pass
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.22)
 
-        url_kind = "addemoji" if sticker_type == "custom_emoji" else "addstickers"
-        share_url = f"https://t.me/{url_kind}/{short_name}"
-        created_sets.append((part_title, share_url, len(chunk)))
+        url_prefix = "https://t.me/addemoji/" if sticker_type == "custom_emoji" else "https://t.me/addstickers/"
+        created.append((pack_title, f"{url_prefix}{pack_name}", len(chunk)))
 
-    return created_sets
+    return created
 
 
-# ==========================================
-# HANDLERS
-# ==========================================
+router = Router()
+
+
 @router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext):
-    if not is_allowed(message.from_user.id if message.from_user else None):
+async def cmd_start(message: Message):
+    uid = message.from_user.id if message.from_user else 0
+    if uid not in ALLOWED_USERS:
         return
-    await state.set_state(BotStates.waiting_crop_input)
+    state = get_user_state(uid)
     await message.answer(
-        "👋 Привет! Я обрезаю материалы под **512×512 с учётом амплитуды движения** "
-        "и сразу собираю из них **наборы стикеров или эмодзи (512×512)**.\n\n"
-        "Отправь мне:\n"
-        "• Архив `.zip` с файлами (`.tgs`, `.json`, `.png`, `.jpg`/`.jpeg`, `.gif`)\n"
-        "• Ссылку на существующий стикерпак или эмодзи-пак (`t.me/addstickers/...` или `t.me/addemoji/...`)\n"
-        "• Или одиночный файл (`.tgs`, `.json`, `.png`, `.jpeg`, `.gif`)",
-        reply_markup=main_menu_kb(),
-        parse_mode="Markdown",
+        format_welcome_text(state),
+        parse_mode=ParseMode.HTML,
+        reply_markup=build_main_keyboard(state),
     )
 
 
-@router.message(Command("crop"))
-async def cmd_crop(message: Message, state: FSMContext):
-    if not is_allowed(message.from_user.id if message.from_user else None):
-        return
-    await state.set_state(BotStates.waiting_crop_input)
-    await message.answer(
-        "✂️ Режим **обрезки 512×512** включён. Пришли `.zip` архив, ссылку на пак или отдельный файл.",
-        parse_mode="Markdown",
-    )
-
-
-@router.callback_query(F.data == "mode_crop")
-async def cb_mode_crop(callback: CallbackQuery, state: FSMContext):
-    if not is_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await state.set_state(BotStates.waiting_crop_input)
-    await callback.message.answer(
-        "✂️ Режим **обрезки 512×512** включён.\n"
-        "Пришли `.zip` архив, ссылку `t.me/addstickers/...` / `t.me/addemoji/...` или одиночный файл.",
-        parse_mode="Markdown",
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data == "mode_pixel")
-async def cb_mode_pixel(callback: CallbackQuery, state: FSMContext):
-    if not is_allowed(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await state.clear()
-    await callback.message.answer(
-        "🎨 Режим **пиксель-арт -> TGS** включён. Пришли пиксельное изображение (PNG/JPEG/GIF)."
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("batch_make:"))
-async def cb_batch_make(callback: CallbackQuery, bot: Bot, state: FSMContext):
-    user_id = callback.from_user.id
-    if not is_allowed(user_id):
-        await callback.answer("Нет доступа", show_alert=True)
+@router.callback_query(F.data.startswith("cfg:"))
+async def cb_config(callback: CallbackQuery):
+    uid = callback.from_user.id if callback.from_user else 0
+    if uid not in ALLOWED_USERS:
+        await callback.answer("⛔ Нет доступа", show_alert=True)
         return
 
-    batch = PENDING_BATCHES.get(user_id)
-    if not batch or not batch.get("items"):
-        await callback.answer("Нет подготовленных файлов. Отправь архив или ссылку заново.", show_alert=True)
+    _, param, val = callback.data.split(":", 2)
+    state = get_user_state(uid)
+    pal_order = ["orig", "retro_red", "sepia", "newsprint", "gb", "pico8", "nes", "1bit"]
+    bg_order = ["auto", "strong", "off"]
+
+    if param == "mode":
+        state["mode"] = val
+        try:
+            await callback.message.edit_text(
+                format_welcome_text(state),
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_main_keyboard(state),
+            )
+        except Exception:
+            pass
+        await callback.answer("Режим переключён")
         return
 
-    action = callback.data.split(":", 1)[1]
-    await callback.answer()
-
-    if action == "zip":
-        items: List[PreparedItem] = batch["items"]
-        base_name = batch.get("base_title", "cropped_512")
-        zip_bytes = await asyncio.to_thread(build_zip_from_items, items)
-        doc = BufferedInputFile(zip_bytes, filename=f"{base_name}_512x512.zip")
-        await callback.message.answer_document(
-            doc,
-            caption=f"📦 Готовый архив 512×512 ({len(items)} файлов).",
-        )
-        return
-
-    batch["sticker_type"] = action
-    await state.set_state(BotStates.waiting_pack_title)
-    kind_label = "эмодзи-пака" if action == "custom_emoji" else "стикерпака"
-    default_title = batch.get("base_title", "Cropped Pack")
-
-    await callback.message.answer(
-        f"✏️ Напиши **название для {kind_label}** (или отправь `.` чтобы использовать `{default_title}`):",
-        parse_mode="Markdown",
-    )
-
-
-@router.message(BotStates.waiting_pack_title, F.text)
-async def handle_pack_title_input(message: Message, bot: Bot, state: FSMContext):
-    user_id = message.from_user.id if message.from_user else 0
-    if not is_allowed(user_id):
-        return
-
-    batch = PENDING_BATCHES.get(user_id)
-    if not batch or not batch.get("items"):
-        await state.set_state(BotStates.waiting_crop_input)
-        await message.answer("⚠️ Сессия истекла. Отправь `.zip` архив или ссылку заново.", parse_mode="Markdown")
-        return
-
-    raw_title = (message.text or "").strip()
-    if raw_title == "." or not raw_title:
-        title = batch.get("base_title", "Cropped Pack")
-    else:
-        title = raw_title[:45]
-
-    sticker_type = batch.get("sticker_type", "custom_emoji")
-    items: List[PreparedItem] = batch["items"]
-
-    await state.set_state(BotStates.waiting_crop_input)
-    status_msg = await message.answer("⏳ Начинаю сборку набора 512×512 в Telegram...")
+    if param == "grid":
+        state["grid"] = int(val)
+    elif param == "pal":
+        cur_idx = pal_order.index(state["palette"]) if state["palette"] in pal_order else 0
+        state["palette"] = pal_order[(cur_idx + 1) % len(pal_order)]
+    elif param == "dither":
+        state["dither"] = val == "1"
+    elif param == "outline":
+        state["outline"] = val == "1"
+    elif param == "bg":
+        cur_idx = bg_order.index(state["bg"]) if state["bg"] in bg_order else 0
+        state["bg"] = bg_order[(cur_idx + 1) % len(bg_order)]
+    elif param == "speed":
+        state["speed"] = float(val)
 
     try:
-        created_sets = await create_telegram_sets_from_items(
-            bot=bot,
-            user_id=user_id,
-            items=items,
-            sticker_type=sticker_type,
-            base_title=title,
-            status_msg=status_msg,
-        )
+        await callback.message.edit_reply_markup(reply_markup=build_main_keyboard(state))
+    except Exception:
+        pass
+    await callback.answer("✅ Сохранено")
 
-        kind_word = "Эмодзи-паки (512×512)" if sticker_type == "custom_emoji" else "Стикерпаки (512×512)"
-        lines = [f"✅ **Готово! Созданы {kind_word}:**\n"]
-        for set_title, share_url, cnt in created_sets:
-            lines.append(f"• [{set_title}]({share_url}) — **{cnt} шт.**")
 
-        await status_msg.edit_text(
-            "\n".join(lines),
-            parse_mode="Markdown",
-            disable_web_page_preview=True,
-        )
-    except Exception as exc:
-        logger.exception("Failed creating Telegram sticker/emoji set")
-        await status_msg.edit_text(f"❌ Ошибка при создании набора: {exc}")
+@router.callback_query(F.data.startswith("batch:"))
+async def cb_batch_action(callback: CallbackQuery, bot: Bot):
+    uid = callback.from_user.id if callback.from_user else 0
+    if uid not in ALLOWED_USERS:
+        await callback.answer("⛔ Нет доступа", show_alert=True)
+        return
+
+    batch = PENDING_BATCHES.get(uid)
+    if not batch or not batch.get("items"):
+        await callback.answer("⚠️ Данные пакета устарели. Отправьте архив или ссылку заново.", show_alert=True)
+        return
+
+    action = callback.data
+    await callback.answer("⏳ Запускаю...")
+
+    async with PROCESS_SEMAPHORE:
+        items: List[Tuple[str, bytes, str, bytes]] = batch["items"]
+        base_title: str = batch["title"]
+
+        if action == "batch:zip":
+            status_msg = await callback.message.answer("📦 Упаковываю файлы 512×512 в ZIP...")
+            zip_pairs = [(zname, zbytes) for zname, zbytes, _, _ in items]
+            safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", base_title).strip("_") or "cropped_512"
+            volumes = await asyncio.to_thread(_build_zip_volumes, zip_pairs, f"{safe_stem}_512x512")
+
+            for idx, (vname, vbytes) in enumerate(volumes, start=1):
+                cap = f"✂️ <b>{base_title}</b> — 512×512 (кроп по амплитуде движения)\n📁 Файлов: <b>{len(items)}</b>"
+                if len(volumes) > 1:
+                    cap += f" | Том {idx}/{len(volumes)}"
+                await callback.message.answer_document(
+                    BufferedInputFile(vbytes, filename=vname),
+                    caption=cap,
+                    parse_mode=ParseMode.HTML,
+                )
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+            return
+
+        if action.startswith("batch:make:"):
+            sticker_type = action.split(":", 2)[2]
+            label = "эмодзи-пак(и)" if sticker_type == "custom_emoji" else "стикерпак(и)"
+            status_msg = await callback.message.answer(
+                f"🚀 Создаю {label} 512×512 из <b>{len(items)}</b> файлов...",
+                parse_mode=ParseMode.HTML,
+            )
+            try:
+                created = await create_telegram_packs_from_batch(
+                    bot=bot,
+                    uid=uid,
+                    batch_items=items,
+                    base_title=base_title,
+                    sticker_type=sticker_type,
+                    status_msg=status_msg,
+                )
+                lines = [
+                    f"✅ <b>Готово!</b> Создано наборов: <b>{len(created)}</b> (всего элементов: <b>{len(items)}</b>)\n"
+                ]
+                for ptitle, plink, cnt in created:
+                    lines.append(f'• <a href="{plink}">{ptitle}</a> — {cnt} шт.')
+
+                await callback.message.answer(
+                    "\n".join(lines),
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+            except Exception as e:
+                logger.exception("Failed to create pack")
+                await status_msg.edit_text(f"❌ Ошибка при создании набора: {e}")
 
 
 @router.message(F.text)
-async def handle_text(message: Message, bot: Bot, state: FSMContext):
-    user_id = message.from_user.id if message.from_user else 0
-    if not is_allowed(user_id):
+async def handle_text_message(message: Message, bot: Bot):
+    uid = message.from_user.id if message.from_user else 0
+    if uid not in ALLOWED_USERS:
         return
 
     text = (message.text or "").strip()
-    match = PACK_LINK_RE.search(text)
+    match = PACK_URL_RE.search(text)
     if not match:
-        await message.answer(
-            "Пришли `.zip` архив, ссылку вида `https://t.me/addstickers/...` или `https://t.me/addemoji/...`, "
-            "либо отдельный файл (`.tgs`, `.json`, `.png`, `.jpeg`, `.gif`).",
-            parse_mode="Markdown",
-        )
         return
 
     pack_name = match.group(1)
-    status_msg = await message.answer(
-        f"⏳ Скачиваю и обрезаю пак `{pack_name}` до краёв 512×512...",
-        parse_mode="Markdown",
-    )
+    async with PROCESS_SEMAPHORE:
+        status_msg = await message.answer(
+            f"🔍 Загружаю набор <b>{pack_name}</b>...",
+            parse_mode=ParseMode.HTML,
+        )
+        try:
+            sticker_set = await bot.get_sticker_set(pack_name)
+            stickers = sticker_set.stickers
+            title = sticker_set.title or pack_name
+            if not stickers:
+                await status_msg.edit_text("⚠️ В этом наборе нет стикеров.")
+                return
 
-    try:
-        items, skipped_video, errors = await prepare_pack_link_items(bot, pack_name)
-        if not items:
+            total = len(stickers)
+            processed: List[Tuple[str, bytes, str, bytes]] = []
+            errors = 0
+
+            for idx, stk in enumerate(stickers, start=1):
+                if stk.is_animated:
+                    ext = ".tgs"
+                elif stk.is_video:
+                    ext = ".webm"
+                else:
+                    ext = ".webp"
+                src_name = f"{idx:03d}_{pack_name}{ext}"
+
+                try:
+                    raw = await download_file_bytes(bot, stk.file_id)
+                    zname, zbytes, fmt, up_bytes = await asyncio.to_thread(_crop_one_for_batch, raw, src_name)
+                    processed.append((zname, zbytes, fmt, up_bytes))
+                except Exception as e:
+                    errors += 1
+                    logger.warning(f"Pack item error ({src_name}): {e}")
+
+                if idx % 10 == 0 or idx == total:
+                    try:
+                        await status_msg.edit_text(
+                            f"✂️ Обрезаю до краёв 512×512 с учётом амплитуды движения:\n"
+                            f"<b>{title}</b> — {idx} из {total}...",
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except Exception:
+                        pass
+
+            if not processed:
+                await status_msg.edit_text("❌ Не удалось обработать ни один элемент из набора.")
+                return
+
+            PENDING_BATCHES[uid] = {
+                "title": title,
+                "items": processed,
+            }
+
+            summary = (
+                f"✅ <b>{title}</b> — обработано <b>{len(processed)}</b> из {total} (512×512).\n"
+                + (f"⚠️ Ошибок: {errors}\n" if errors else "")
+                + "\nВыберите действие:"
+            )
             await status_msg.edit_text(
-                f"❌ Не удалось подготовить стикеры из пака `{pack_name}`."
-                + (f"\nПропущено видео (.webm): {skipped_video}" if skipped_video else ""),
-                parse_mode="Markdown",
+                summary,
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_batch_action_keyboard(len(processed)),
+            )
+        except Exception as e:
+            logger.exception("Sticker set link processing failed")
+            await status_msg.edit_text(f"❌ Ошибка при загрузке набора <b>{pack_name}</b>: {e}", parse_mode=ParseMode.HTML)
+
+
+def _extract_incoming_file(message: Message) -> Tuple[Optional[str], str, int, bool]:
+    if message.animation:
+        a = message.animation
+        return a.file_id, a.file_name or "anim.mp4", a.file_size or 0, False
+    if message.document:
+        d = message.document
+        fname = d.file_name or "file"
+        mime = (d.mime_type or "").lower()
+        is_zip = fname.lower().endswith(".zip") or "zip" in mime
+        return d.file_id, fname, d.file_size or 0, is_zip
+    if message.video:
+        v = message.video
+        return v.file_id, v.file_name or "video.mp4", v.file_size or 0, False
+    if message.video_note:
+        vn = message.video_note
+        return vn.file_id, "videonote.mp4", vn.file_size or 0, False
+    if message.photo:
+        p = message.photo[-1]
+        return p.file_id, "photo.png", p.file_size or 0, False
+    if message.sticker:
+        s = message.sticker
+        if s.is_animated:
+            ext = ".tgs"
+        elif s.is_video:
+            ext = ".webm"
+        else:
+            ext = ".webp"
+        return s.file_id, f"sticker{ext}", s.file_size or 0, False
+    return None, "", 0, False
+
+
+@router.message(F.document | F.sticker | F.animation | F.photo | F.video | F.video_note)
+async def handle_media_message(message: Message, bot: Bot):
+    uid = message.from_user.id if message.from_user else 0
+    if uid not in ALLOWED_USERS:
+        return
+
+    file_id, file_name, file_size, is_zip = _extract_incoming_file(message)
+    if not file_id:
+        return
+
+    if file_size and file_size > 20 * 1024 * 1024:
+        await message.answer("⚠️ Файл больше 20 МБ — Telegram Bot API не позволяет скачивать такие файлы.")
+        return
+
+    state = get_user_state(uid)
+    mode = state.get("mode", "crop")
+
+    async with PROCESS_SEMAPHORE:
+        raw_bytes = await download_file_bytes(bot, file_id)
+
+        if mode == "pixel":
+            if is_zip:
+                status_msg = await message.answer("📦 Конвертирую архив в пиксель-арт .TGS и собираю эмодзи-пак...")
+                supported = (".gif", ".png", ".webp", ".jpg", ".jpeg", ".mp4", ".webm", ".mov", ".svg", ".json", ".tgs")
+                items: List[Tuple[str, bytes, str, bytes]] = []
+                with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin:
+                    entries = [
+                        i for i in zin.infolist()
+                        if not i.is_dir()
+                        and not os.path.basename(i.filename).startswith(".")
+                        and "__MACOSX" not in i.filename
+                        and i.filename.lower().endswith(supported)
+                    ]
+                    entries.sort(key=lambda x: x.filename)
+                    for idx, info in enumerate(entries, start=1):
+                        stem = os.path.splitext(os.path.basename(info.filename))[0]
+                        tgs_b, _ = await asyncio.to_thread(
+                            convert_any_to_pixel_tgs,
+                            zin.read(info.filename),
+                            grid_size=state["grid"],
+                            palette_id=state["palette"],
+                            dither=state["dither"],
+                            outline=state["outline"],
+                            speed=state["speed"],
+                            bg_mode=state["bg"],
+                            orig_name=info.filename,
+                        )
+                        items.append((f"{idx:03d}_{stem}.tgs", tgs_b, "animated", tgs_b))
+
+                if not items:
+                    await status_msg.edit_text("⚠️ В архиве не найдено подходящих файлов.")
+                    return
+
+                title = (message.caption or "").strip() or os.path.splitext(file_name)[0] or "Pixel Emoji"
+                created = await create_telegram_packs_from_batch(
+                    bot=bot,
+                    uid=uid,
+                    batch_items=items,
+                    base_title=title,
+                    sticker_type="custom_emoji",
+                    status_msg=status_msg,
+                )
+                lines = [f"✅ Создано пиксельных эмодзи-паков: <b>{len(created)}</b>\n"]
+                for ptitle, plink, cnt in created:
+                    lines.append(f'• <a href="{plink}">{ptitle}</a> — {cnt} шт.')
+                await message.answer("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+                return
+
+            tgs_bytes, meta = await asyncio.to_thread(
+                convert_any_to_pixel_tgs,
+                file_bytes=raw_bytes,
+                grid_size=state["grid"],
+                palette_id=state["palette"],
+                dither=state["dither"],
+                outline=state["outline"],
+                speed=state["speed"],
+                bg_mode=state["bg"],
+                orig_name=file_name,
+            )
+            await message.answer_sticker(BufferedInputFile(tgs_bytes, filename="sticker.tgs"))
+            await message.answer(
+                f"👾 Сетка: <b>{meta['grid']}</b> | Цветов: <b>{meta['colors']}</b> | {meta['kb']} КБ",
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_main_keyboard(state),
             )
             return
 
-        PENDING_BATCHES[user_id] = {
-            "items": items,
-            "base_title": pack_name,
-        }
+        # CROP 512x512 MODE
+        if is_zip:
+            status_msg = await message.answer("📦 Распаковываю ZIP-архив и обрезаю файлы до краёв 512×512 с учётом амплитуды...")
+            supported_ext = (".tgs", ".json", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".webm")
+            processed: List[Tuple[str, bytes, str, bytes]] = []
+            errors = 0
 
-        info_lines = [
-            f"✅ Пак `{pack_name}` обрезан под **512×512** (с учётом амплитуды).",
-            f"📦 Готово файлов: **{len(items)}**",
-        ]
-        if skipped_video:
-            info_lines.append(f"⚠️ Пропущено видео-стикеров (.webm): {skipped_video}")
-        if errors:
-            info_lines.append(f"⚠️ Ошибок: {len(errors)}")
-        info_lines.append("\nЧто сделать с результатом?")
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin:
+                entries = [
+                    info for info in zin.infolist()
+                    if not info.is_dir()
+                    and not os.path.basename(info.filename).startswith(".")
+                    and "__MACOSX" not in info.filename
+                    and info.filename.lower().endswith(supported_ext)
+                ]
+                entries.sort(key=lambda x: x.filename)
 
-        await status_msg.edit_text(
-            "\n".join(info_lines),
-            reply_markup=batch_action_kb(),
-            parse_mode="Markdown",
-        )
-    except Exception as exc:
-        logger.exception("Error processing sticker pack %s", pack_name)
-        await status_msg.edit_text(f"❌ Ошибка при обработке пака `{pack_name}`: {exc}", parse_mode="Markdown")
+                if not entries:
+                    await status_msg.edit_text(
+                        "⚠️ В архиве не найдено поддерживаемых файлов (.tgs, .json, .png, .jpg, .jpeg, .gif, .webp, .webm)."
+                    )
+                    return
 
+                total = len(entries)
+                for idx, info in enumerate(entries, start=1):
+                    orig_base = os.path.basename(info.filename)
+                    numbered = f"{idx:03d}_{orig_base}"
+                    try:
+                        zname, zbytes, fmt, up_bytes = await asyncio.to_thread(
+                            _crop_one_for_batch, zin.read(info.filename), numbered
+                        )
+                        processed.append((zname, zbytes, fmt, up_bytes))
+                    except Exception as e:
+                        errors += 1
+                        logger.warning(f"ZIP item crop error ({orig_base}): {e}")
 
-@router.message(F.sticker)
-async def handle_sticker(message: Message, bot: Bot):
-    if not is_allowed(message.from_user.id if message.from_user else None):
-        return
+                    if idx % 10 == 0 or idx == total:
+                        try:
+                            await status_msg.edit_text(
+                                f"✂️ Обрезаю до краёв 512×512 по амплитуде движения: <b>{idx}</b> из {total}...",
+                                parse_mode=ParseMode.HTML,
+                            )
+                        except Exception:
+                            pass
 
-    st = message.sticker
-    if st.is_video:
-        await message.answer("⚠️ Видео-стикеры (.webm) не поддерживаются для обрезки.")
-        return
-
-    status_msg = await message.answer("⏳ Обрезаю стикер под 512×512...")
-    try:
-        raw = await download_tg_file(bot, st.file_id)
-        if st.is_animated:
-            tgs_bytes, _ = await asyncio.to_thread(crop_tgs_or_json_bytes, raw, True)
-            doc = BufferedInputFile(tgs_bytes, filename="sticker_512.tgs")
-        else:
-            png_bytes = await asyncio.to_thread(crop_static_image_bytes, raw, "PNG")
-            doc = BufferedInputFile(png_bytes, filename="sticker_512.png")
-
-        await message.answer_document(doc, caption="✅ Обрезано под 512×512 с учётом амплитуды.")
-        await status_msg.delete()
-    except Exception as exc:
-        logger.exception("Error cropping single sticker")
-        await status_msg.edit_text(f"❌ Ошибка обрезки стикера: {exc}")
-
-
-@router.message(F.photo)
-async def handle_photo(message: Message, bot: Bot, state: FSMContext):
-    if not is_allowed(message.from_user.id if message.from_user else None):
-        return
-
-    current_state = await state.get_state()
-    photo = message.photo[-1]
-    raw = await download_tg_file(bot, photo.file_id)
-
-    if current_state is None:
-        tgs_bytes = await asyncio.to_thread(pixel_image_to_tgs, raw)
-        doc = BufferedInputFile(tgs_bytes, filename="pixel_512.tgs")
-        await message.answer_document(doc, caption="✅ Пиксель-арт сконвертирован в TGS 512×512.")
-        return
-
-    status_msg = await message.answer("⏳ Обрезаю изображение под 512×512...")
-    try:
-        png_bytes = await asyncio.to_thread(crop_static_image_bytes, raw, "PNG")
-        doc = BufferedInputFile(png_bytes, filename="image_512.png")
-        await message.answer_document(doc, caption="✅ Обрезано под 512×512.")
-        await status_msg.delete()
-    except Exception as exc:
-        logger.exception("Error cropping photo")
-        await status_msg.edit_text(f"❌ Ошибка: {exc}")
-
-
-@router.message(F.animation)
-async def handle_animation(message: Message, bot: Bot):
-    if not is_allowed(message.from_user.id if message.from_user else None):
-        return
-
-    anim = message.animation
-    fname = anim.file_name or "animation.gif"
-    status_msg = await message.answer("⏳ Обрезаю анимацию под 512×512 с учётом амплитуды...")
-    try:
-        raw = await download_tg_file(bot, anim.file_id)
-        if fname.lower().endswith(".tgs"):
-            tgs_bytes, _ = await asyncio.to_thread(crop_tgs_or_json_bytes, raw, True)
-            doc = BufferedInputFile(tgs_bytes, filename="animation_512.tgs")
-        else:
-            gif_bytes = await asyncio.to_thread(crop_gif_bytes, raw)
-            doc = BufferedInputFile(gif_bytes, filename="animation_512.gif")
-
-        await message.answer_document(doc, caption="✅ Анимация обрезана под 512×512.")
-        await status_msg.delete()
-    except Exception as exc:
-        logger.exception("Error cropping animation")
-        await status_msg.edit_text(f"❌ Ошибка обрезки анимации: {exc}")
-
-
-@router.message(F.document)
-async def handle_document(message: Message, bot: Bot, state: FSMContext):
-    user_id = message.from_user.id if message.from_user else 0
-    if not is_allowed(user_id):
-        return
-
-    doc_in = message.document
-    fname = doc_in.file_name or "file"
-    base_name, ext = os.path.splitext(fname)
-    ext_low = ext.lower()
-    current_state = await state.get_state()
-
-    if doc_in.file_size and doc_in.file_size > 20 * 1024 * 1024:
-        await message.answer("⚠️ Файл превышает лимит Telegram Bot API (20 МБ).")
-        return
-
-    raw = await download_tg_file(bot, doc_in.file_id)
-
-    if current_state is None and ext_low in {".png", ".jpg", ".jpeg", ".gif"}:
-        status_msg = await message.answer("⏳ Конвертирую пиксель-арт в TGS...")
-        try:
-            tgs_bytes = await asyncio.to_thread(pixel_image_to_tgs, raw)
-            out_doc = BufferedInputFile(tgs_bytes, filename=f"{base_name}_pixel.tgs")
-            await message.answer_document(out_doc, caption="✅ Готово (TGS 512×512).")
-            await status_msg.delete()
-        except Exception as exc:
-            await status_msg.edit_text(f"❌ Ошибка конвертации: {exc}")
-        return
-
-    if ext_low == ".zip":
-        status_msg = await message.answer(
-            f"⏳ Распаковываю `{fname}` и обрезаю файлы до краёв 512×512 с учётом амплитуды...",
-            parse_mode="Markdown",
-        )
-        try:
-            items, errors = await asyncio.to_thread(prepare_zip_items, raw)
-            if not items:
-                await status_msg.edit_text(
-                    "❌ В архиве не найдено поддерживаемых файлов (`.tgs`, `.json`, `.png`, `.jpg`, `.jpeg`, `.gif`).",
-                    parse_mode="Markdown",
-                )
+            if not processed:
+                await status_msg.edit_text("❌ Не удалось обрезать ни один файл из архива.")
                 return
 
-            PENDING_BATCHES[user_id] = {
-                "items": items,
-                "base_title": base_name or "Cropped Pack",
+            title = (message.caption or "").strip() or os.path.splitext(file_name)[0] or "Cropped 512"
+            PENDING_BATCHES[uid] = {
+                "title": title,
+                "items": processed,
             }
 
-            info_lines = [
-                f"✅ Архив `{fname}` обработан и обрезан под **512×512**.",
-                f"📦 Подготовлено файлов: **{len(items)}**",
-            ]
-            if len(items) > MAX_STICKERS_PER_SET:
-                info_lines.append(
-                    f"ℹ️ При создании стикерпака будет автоматически разбито на несколько наборов (по {MAX_STICKERS_PER_SET} шт.)."
-                )
-            if len(items) > MAX_EMOJI_PER_SET:
-                info_lines.append(
-                    f"ℹ️ При создании эмодзи-пака будет автоматически разбито на несколько наборов (по {MAX_EMOJI_PER_SET} шт.)."
-                )
-            if errors:
-                info_lines.append(f"⚠️ Пропущено с ошибками: {len(errors)}")
-            info_lines.append("\nВыбери действие:")
-
-            await status_msg.edit_text(
-                "\n".join(info_lines),
-                reply_markup=batch_action_kb(),
-                parse_mode="Markdown",
+            summary = (
+                f"✅ Архив <b>{title}</b> — обрезано <b>{len(processed)}</b> из {len(entries)} файлов (512×512).\n"
+                + (f"⚠️ Пропущено с ошибкой: {errors}\n" if errors else "")
+                + "\nВыберите, что сделать дальше:"
             )
-        except Exception as exc:
-            logger.exception("Error processing ZIP archive")
-            await status_msg.edit_text(f"❌ Ошибка обработки архива: {exc}")
-        return
+            await status_msg.edit_text(
+                summary,
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_batch_action_keyboard(len(processed)),
+            )
+            return
 
-    if ext_low in {".tgs", ".json", ".png", ".jpg", ".jpeg", ".webp", ".gif"}:
-        status_msg = await message.answer(f"⏳ Обрезаю `{fname}` под 512×512...", parse_mode="Markdown")
+        # SINGLE FILE / STICKER CROP
+        status_msg = await message.answer("✂️ Обрезаю до краёв 512×512 с учётом амплитуды движения...")
         try:
-            if ext_low == ".tgs":
-                tgs_bytes, _ = await asyncio.to_thread(crop_tgs_or_json_bytes, raw, True)
-                outputs = [(f"{base_name}_512.tgs", tgs_bytes)]
-            elif ext_low == ".json":
-                tgs_bytes, json_bytes = await asyncio.to_thread(crop_tgs_or_json_bytes, raw, False)
-                outputs = [(f"{base_name}_512.tgs", tgs_bytes), (f"{base_name}_512.json", json_bytes)]
-            elif ext_low == ".gif":
-                gif_bytes = await asyncio.to_thread(crop_gif_bytes, raw)
-                outputs = [(f"{base_name}_512.gif", gif_bytes)]
-            else:
-                png_bytes = await asyncio.to_thread(crop_static_image_bytes, raw, "PNG")
-                outputs = [(f"{base_name}_512.png", png_bytes)]
-
-            for out_name, out_data in outputs:
-                out_doc = BufferedInputFile(out_data, filename=out_name)
+            zname, zbytes, fmt, up_bytes = await asyncio.to_thread(_crop_one_for_batch, raw_bytes, file_name)
+            if fmt == "video":
+                await message.answer_sticker(BufferedInputFile(up_bytes, filename="sticker.webm"))
                 await message.answer_document(
-                    out_doc,
-                    caption=f"✅ `{out_name}` (512×512, с учётом амплитуды)",
-                    parse_mode="Markdown",
+                    BufferedInputFile(zbytes, filename=zname),
+                    caption=f"✂️ <b>{zname}</b> — 512×512 (кроп по амплитуде движения)",
+                    parse_mode=ParseMode.HTML,
                 )
-            await status_msg.delete()
-        except Exception as exc:
-            logger.exception("Error cropping document %s", fname)
-            await status_msg.edit_text(f"❌ Ошибка обрезки `{fname}`: {exc}", parse_mode="Markdown")
-        return
+            elif fmt == "animated":
+                await message.answer_sticker(BufferedInputFile(up_bytes, filename="sticker.tgs"))
+                await message.answer_document(
+                    BufferedInputFile(zbytes, filename=zname),
+                    caption=f"✂️ <b>{zname}</b> — 512×512 (кроп по амплитуде движения)",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await message.answer_document(
+                    BufferedInputFile(zbytes, filename=zname),
+                    caption=f"✂️ <b>{zname}</b> — 512×512 (кроп до краёв)",
+                    parse_mode=ParseMode.HTML,
+                )
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+        except Exception as e:
+            logger.exception("Single file crop error")
+            await status_msg.edit_text(f"❌ Ошибка при обрезке ({file_name}): {e}")
 
-    await message.answer(
-        "⚠️ Неподдерживаемый формат. Отправь `.tgs`, `.json`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.zip` "
-        "или ссылку на стикерпак.",
-        parse_mode="Markdown",
-    )
 
-
-# ==========================================
-# WEBHOOK / POLLING & RENDER HEALTHCHECK SERVER
-# ==========================================
 async def health_handler(request: web.Request) -> web.Response:
     return web.Response(text="OK", status=200)
 
 
-async def self_ping_task():
-    await asyncio.sleep(25)
+async def self_ping_loop():
+    await asyncio.sleep(30)
     while True:
-        if WEBHOOK_HOST:
+        if RENDER_EXTERNAL_URL:
             try:
-                def _ping():
-                    req = urllib.request.Request(
-                        WEBHOOK_HOST, headers={"User-Agent": "RenderKeepAlive/1.0"}
-                    )
-                    with urllib.request.urlopen(req, timeout=15) as resp:
-                        resp.read()
-
-                await asyncio.to_thread(_ping)
-            except Exception as exc:
-                logger.debug("KeepAlive ping warning: %s", exc)
+                req = urllib.request.Request(
+                    f"{RENDER_EXTERNAL_URL}/health",
+                    headers={"User-Agent": "RenderKeepAlive/1.0"},
+                )
+                await asyncio.to_thread(lambda: urllib.request.urlopen(req, timeout=15).read())
+            except Exception as e:
+                logger.warning(f"KeepAlive ping warning: {e}")
         await asyncio.sleep(480)
 
 
-async def on_startup_webhook(bot: Bot):
-    webhook_url = f"{WEBHOOK_HOST.rstrip('/')}{WEBHOOK_PATH}"
-    await bot.set_webhook(webhook_url, drop_pending_updates=False)
-    asyncio.create_task(self_ping_task())
-    logger.info("Webhook mode enabled at %s", webhook_url)
+async def main():
+    bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher()
+    dp.include_router(router)
 
-
-async def run_polling_safe(bot: Bot, dp: Dispatcher):
-    # Wait briefly on startup so an older Render deploy container shuts down cleanly
-    await asyncio.sleep(4)
-    await bot.delete_webhook(drop_pending_updates=False)
-
-    backoff = 4.0
-    while True:
-        try:
-            logger.info("Starting polling...")
-            await dp.start_polling(bot, handle_signals=False)
-            break
-        except TelegramConflictError:
-            logger.warning(
-                "TelegramConflictError: another instance is active. Retrying in %.1fs...",
-                backoff,
-            )
-            await asyncio.sleep(backoff)
-            backoff = min(25.0, backoff * 1.5)
-        except Exception as exc:
-            logger.exception("Polling error: %s. Retrying in 5s...", exc)
-            await asyncio.sleep(5.0)
-
-
-async def run_polling_with_http(bot: Bot, dp: Dispatcher):
     app = web.Application()
     app.router.add_get("/", health_handler)
     app.router.add_get("/health", health_handler)
 
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
-    await site.start()
-    logger.info("Health server listening on port %s", PORT)
+    if RENDER_EXTERNAL_URL:
+        webhook_url = f"{RENDER_EXTERNAL_URL}{WEBHOOK_PATH}"
+        await bot.set_webhook(webhook_url, drop_pending_updates=False)
+        logger.info(f"Running in WEBHOOK mode: {webhook_url}")
 
-    try:
-        await run_polling_safe(bot, dp)
-    finally:
-        await runner.cleanup()
-
-
-def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN environment variable is required")
-
-    bot = Bot(token=BOT_TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(router)
-
-    if WEBHOOK_HOST:
-        from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
-
-        dp.startup.register(on_startup_webhook)
-        app = web.Application()
-        app.router.add_get("/", health_handler)
-        app.router.add_get("/health", health_handler)
-
-        SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path=WEBHOOK_PATH)
+        webhook_requests_handler = SimpleRequestHandler(dispatcher=dp, bot=bot)
+        webhook_requests_handler.register(app, path=WEBHOOK_PATH)
         setup_application(app, dp, bot=bot)
-        web.run_app(app, host="0.0.0.0", port=PORT)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
+        await site.start()
+
+        asyncio.create_task(self_ping_loop())
+        await asyncio.Event().wait()
     else:
-        asyncio.run(run_polling_with_http(bot, dp))
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
+        await site.start()
+
+        logger.info("Running in POLLING mode (no RENDER_EXTERNAL_URL set)")
+        await asyncio.sleep(4)
+        await bot.delete_webhook(drop_pending_updates=False)
+
+        backoff = 3
+        while True:
+            try:
+                await dp.start_polling(bot, handle_signals=False)
+                break
+            except TelegramConflictError:
+                logger.warning(f"Conflict detected (another instance running). Retrying in {backoff}s...")
+                await asyncio.sleep(backoff)
+                backoff = min(25, backoff + 4)
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
