@@ -1,192 +1,185 @@
 import io
-import math
-import zipfile
-from typing import List, Tuple, Optional
+import os
+import gzip
+import json
+import tempfile
 import numpy as np
-from PIL import Image, ImageSequence
+from PIL import Image
 import imageio.v3 as iio
 
+try:
+    from rlottie_python import LottieAnimation
+except ImportError:
+    LottieAnimation = None
 
-def _get_union_bbox(frames_rgba: List[Image.Image], alpha_threshold: int = 8) -> Optional[Tuple[int, int, int, int]]:
-    min_x, min_y = math.inf, math.inf
-    max_x, max_y = -1, -1
+
+def _compute_union_bbox(frames_rgba, alpha_threshold=12):
+    min_x, min_y = None, None
+    max_x, max_y = None, None
 
     for frame in frames_rgba:
-        arr = np.array(frame, dtype=np.uint8)
+        arr = np.asarray(frame, dtype=np.uint8)
         alpha = arr[:, :, 3]
         ys, xs = np.where(alpha > alpha_threshold)
         if xs.size == 0 or ys.size == 0:
             continue
-        min_x = min(min_x, int(xs.min()))
-        min_y = min(min_y, int(ys.min()))
-        max_x = max(max_x, int(xs.max()))
-        max_y = max(max_y, int(ys.max()))
+        fx0, fx1 = int(xs.min()), int(xs.max()) + 1
+        fy0, fy1 = int(ys.min()), int(ys.max()) + 1
 
-    if max_x < 0 or max_y < 0:
-        return None
-    return (int(min_x), int(min_y), int(max_x) + 1, int(max_y) + 1)
+        min_x = fx0 if min_x is None else min(min_x, fx0)
+        min_y = fy0 if min_y is None else min(min_y, fy0)
+        max_x = fx1 if max_x is None else max(max_x, fx1)
+        max_y = fy1 if max_y is None else max(max_y, fy1)
+
+    if min_x is None:
+        w, h = frames_rgba[0].size
+        return (0, 0, w, h)
+
+    return (min_x, min_y, max_x, max_y)
 
 
-def _fit_frame_512(
-    frame: Image.Image,
-    bbox: Tuple[int, int, int, int],
-    target_size: int = 512,
-    resample=Image.Resampling.LANCZOS,
-) -> Image.Image:
-    cropped = frame.crop(bbox)
-    cw, ch = cropped.size
-    if cw <= 0 or ch <= 0:
-        return Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
+def _crop_and_fit_512(frames_rgba, target_size=512):
+    bbox = _compute_union_bbox(frames_rgba)
+    bw = max(1, bbox[2] - bbox[0])
+    bh = max(1, bbox[3] - bbox[1])
 
-    scale = target_size / max(cw, ch)
-    new_w = max(1, int(round(cw * scale)))
-    new_h = max(1, int(round(ch * scale)))
+    scale = target_size / float(max(bw, bh))
+    new_w = max(1, int(round(bw * scale)))
+    new_h = max(1, int(round(bh * scale)))
 
-    resized = cropped.resize((new_w, new_h), resample=resample)
-    canvas = Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
     offset_x = (target_size - new_w) // 2
     offset_y = (target_size - new_h) // 2
-    canvas.paste(resized, (offset_x, offset_y), resized)
-    return canvas
+
+    out_frames = []
+    for frame in frames_rgba:
+        cropped = frame.crop(bbox)
+        resized = cropped.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
+        canvas.paste(resized, (offset_x, offset_y), resized)
+        out_frames.append(canvas)
+
+    return out_frames
 
 
-def crop_static_png_to_512(image_bytes: bytes, pixel_mode: bool = False) -> bytes:
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-    bbox = _get_union_bbox([img])
-    resample = Image.Resampling.NEAREST if pixel_mode else Image.Resampling.LANCZOS
-
-    if bbox is None:
-        out_img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
-    else:
-        out_img = _fit_frame_512(img, bbox, 512, resample=resample)
-
-    out_buf = io.BytesIO()
-    out_img.save(out_buf, format="PNG", optimize=True)
-    return out_buf.getvalue()
+def _encode_png_512(frame_rgba):
+    fitted = _crop_and_fit_512([frame_rgba], target_size=512)[0]
+    buf = io.BytesIO()
+    fitted.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
 
 
-def _load_frames_from_gif_or_webp(data: bytes) -> Tuple[List[Image.Image], List[int]]:
-    im = Image.open(io.BytesIO(data))
-    frames: List[Image.Image] = []
-    durations: List[int] = []
-
-    for frame in ImageSequence.Iterator(im):
-        rgba = frame.convert("RGBA")
-        frames.append(rgba)
-        dur = frame.info.get("duration", im.info.get("duration", 40))
-        durations.append(max(20, int(dur)))
-
-    return frames, durations
-
-
-def _load_frames_from_webm(data: bytes) -> Tuple[List[Image.Image], List[int]]:
-    frames: List[Image.Image] = []
-    try:
-        meta = iio.immeta(data, plugin="pyav")
-        fps = float(meta.get("fps", 30.0)) or 30.0
-    except Exception:
-        fps = 30.0
-
-    dur_ms = max(20, int(round(1000.0 / fps)))
-    raw_frames = iio.imread(data, plugin="pyav")
-    for arr in raw_frames:
-        if arr.shape[2] == 3:
-            alpha = np.full((arr.shape[0], arr.shape[1], 1), 255, dtype=np.uint8)
-            arr = np.concatenate([arr, alpha], axis=2)
-        frames.append(Image.fromarray(arr, mode="RGBA"))
-
-    durations = [dur_ms] * len(frames)
-    return frames, durations
-
-
-def _encode_transparent_gif(frames: List[Image.Image], durations: List[int]) -> bytes:
-    gif_frames: List[Image.Image] = []
-    for frame in frames:
-        arr = np.array(frame, dtype=np.uint8)
+def _encode_gif_512(frames_rgba, durations_ms):
+    fitted_frames = _crop_and_fit_512(frames_rgba, target_size=512)
+    pal_frames = []
+    for fr in fitted_frames:
+        arr = np.array(fr, dtype=np.uint8)
         alpha = arr[:, :, 3]
-        rgb = Image.fromarray(arr[:, :, :3], mode="RGB")
-        pal_img = rgb.quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-        pal_arr = np.array(pal_img, dtype=np.uint8)
-        pal_arr[alpha < 128] = 255
+        rgb_img = Image.fromarray(arr[:, :, :3], mode="RGB")
+        p_img = rgb_img.quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
+        p_arr = np.array(p_img, dtype=np.uint8)
+        p_arr[alpha < 128] = 255
+        out_p = Image.fromarray(p_arr, mode="P")
+        pal = p_img.getpalette()[:255 * 3]
+        pal += [0, 0, 0] * (256 - len(pal) // 3)
+        out_p.putpalette(pal)
+        pal_frames.append(out_p)
 
-        palette = pal_img.getpalette() or []
-        palette = palette[: 255 * 3] + [0] * max(0, 255 * 3 - len(palette))
-        palette += [0, 0, 0]
-
-        out_p = Image.fromarray(pal_arr, mode="P")
-        out_p.putpalette(palette)
-        out_p.info["transparency"] = 255
-        out_p.info["disposal"] = 2
-        gif_frames.append(out_p)
-
-    out_buf = io.BytesIO()
-    gif_frames[0].save(
-        out_buf,
+    buf = io.BytesIO()
+    pal_frames[0].save(
+        buf,
         format="GIF",
         save_all=True,
-        append_images=gif_frames[1:],
-        duration=durations,
+        append_images=pal_frames[1:],
+        duration=durations_ms,
         loop=0,
-        transparency=255,
         disposal=2,
+        transparency=255,
         optimize=False,
     )
-    return out_buf.getvalue()
+    return buf.getvalue()
 
 
-def crop_animated_to_512_gif(
-    data: bytes,
-    ext: str = "webp",
-    pixel_mode: bool = False,
-) -> bytes:
-    ext_clean = ext.lower().lstrip(".")
-    if ext_clean == "webm":
-        frames, durations = _load_frames_from_webm(data)
-    else:
-        frames, durations = _load_frames_from_gif_or_webp(data)
+def _render_tgs_frames(tgs_bytes):
+    if LottieAnimation is None:
+        raise RuntimeError("rlottie-python не установлен для рендера .tgs")
 
-    if not frames:
-        raise ValueError("Не удалось извлечь кадры из анимации.")
+    raw_json = gzip.decompress(tgs_bytes).decode("utf-8")
+    data = json.loads(raw_json)
+    fps = float(data.get("fr", 60)) or 60.0
 
-    bbox = _get_union_bbox(frames)
-    resample = Image.Resampling.NEAREST if pixel_mode else Image.Resampling.LANCZOS
+    with tempfile.NamedTemporaryFile(suffix=".json", mode="w", encoding="utf-8", delete=False) as tf:
+        tf.write(raw_json)
+        tmp_path = tf.name
 
-    fitted_frames: List[Image.Image] = []
-    for f in frames:
-        if bbox is None:
-            fitted_frames.append(Image.new("RGBA", (512, 512), (0, 0, 0, 0)))
-        else:
-            fitted_frames.append(_fit_frame_512(f, bbox, 512, resample=resample))
+    try:
+        anim = LottieAnimation.from_file(tmp_path)
+        total_frames = anim.lottie_animation_get_totalframe()
+        step = 2 if total_frames > 90 else 1
+        frames = []
+        for idx in range(0, total_frames, step):
+            im = anim.render_pillow_frame(frame_num=idx)
+            frames.append(im.convert("RGBA"))
+        frame_ms = max(20, int(round((1000.0 / fps) * step)))
+        durations = [frame_ms] * len(frames)
+        return frames, durations
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
-    return _encode_transparent_gif(fitted_frames, durations)
+
+def _read_video_frames(video_bytes, ext=".webm"):
+    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
+        tf.write(video_bytes)
+        tmp_path = tf.name
+
+    try:
+        meta = iio.immeta(tmp_path, plugin="pyav")
+        fps = float(meta.get("fps", 30)) or 30.0
+        raw_frames = iio.imread(tmp_path, plugin="pyav")
+        total = len(raw_frames)
+        step = 2 if total > 90 else 1
+        frames = []
+        for idx in range(0, total, step):
+            fr = raw_frames[idx]
+            pil_fr = Image.fromarray(fr).convert("RGBA")
+            frames.append(pil_fr)
+        frame_ms = max(20, int(round((1000.0 / fps) * step)))
+        durations = [frame_ms] * len(frames)
+        return frames, durations
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
-def build_zip_chunks(
-    files: List[Tuple[str, bytes]],
-    base_name: str,
-    max_bytes: int = 45 * 1024 * 1024,
-) -> List[Tuple[str, bytes]]:
-    chunks: List[Tuple[str, bytes]] = []
-    current_buf = io.BytesIO()
-    current_zip = zipfile.ZipFile(current_buf, mode="w", compression=zipfile.ZIP_DEFLATED)
-    part_idx = 1
-    items_in_current = 0
+def crop_media_to_512(file_bytes, filename):
+    ext = os.path.splitext(filename.lower())[1]
 
-    for filename, content in files:
-        if items_in_current > 0 and (current_buf.tell() + len(content)) > max_bytes:
-            current_zip.close()
-            chunks.append((f"{base_name}_part{part_idx}.zip", current_buf.getvalue()))
-            part_idx += 1
-            current_buf = io.BytesIO()
-            current_zip = zipfile.ZipFile(current_buf, mode="w", compression=zipfile.ZIP_DEFLATED)
-            items_in_current = 0
+    if ext == ".tgs":
+        frames, durations = _render_tgs_frames(file_bytes)
+        out_bytes = _encode_gif_512(frames, durations)
+        out_name = os.path.splitext(filename)[0] + ".gif"
+        return out_name, out_bytes
 
-        current_zip.writestr(filename, content)
-        items_in_current += 1
+    if ext in (".webm", ".mp4", ".mov"):
+        frames, durations = _read_video_frames(file_bytes, ext=ext)
+        out_bytes = _encode_gif_512(frames, durations)
+        out_name = os.path.splitext(filename)[0] + ".gif"
+        return out_name, out_bytes
 
-    current_zip.close()
-    if items_in_current > 0:
-        name = f"{base_name}.zip" if part_idx == 1 else f"{base_name}_part{part_idx}.zip"
-        chunks.append((name, current_buf.getvalue()))
+    img = Image.open(io.BytesIO(file_bytes))
+    n_frames = getattr(img, "n_frames", 1)
 
-    return chunks
+    if n_frames > 1:
+        frames = []
+        durations = []
+        for i in range(n_frames):
+            img.seek(i)
+            frames.append(img.convert("RGBA"))
+            durations.append(max(20, int(img.info.get("duration", 40))))
+        out_bytes = _encode_gif_512(frames, durations)
+        out_name = os.path.splitext(filename)[0] + ".gif"
+        return out_name, out_bytes
+
+    out_bytes = _encode_png_512(img.convert("RGBA"))
+    out_name = os.path.splitext(filename)[0] + ".png"
+    return out_name, out_bytes
