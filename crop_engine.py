@@ -16,6 +16,7 @@ except Exception:
     HAS_RLOTTIE = False
 
 CANVAS_SIZE = 512
+MAX_DURATION_SEC = 2.95
 
 
 def _bg_color_mask(rgba: np.ndarray, tol: int = 24) -> np.ndarray:
@@ -103,6 +104,23 @@ def fit_frame_to_512(
     return canvas
 
 
+def _speedup_durations_to_limit(durations_ms: List[int], max_total_sec: float = MAX_DURATION_SEC) -> List[int]:
+    """
+    If total duration of frames exceeds max_total_sec, proportionally speed up
+    every frame's delay so the full animation fits within max_total_sec without cutting.
+    """
+    if not durations_ms:
+        return durations_ms
+    clean = [max(10, int(d or 40)) for d in durations_ms]
+    total_ms = sum(clean)
+    limit_ms = int(max_total_sec * 1000)
+    if total_ms <= limit_ms:
+        return clean
+
+    factor = limit_ms / float(total_ms)
+    return [max(10, int(round(d * factor))) for d in clean]
+
+
 def crop_static_image_bytes(data: bytes, out_format: str = "PNG") -> bytes:
     """Crop PNG/JPEG/WEBP static image to edges and fit into 512x512 transparent PNG."""
     with Image.open(io.BytesIO(data)) as im:
@@ -121,7 +139,7 @@ def crop_static_image_bytes(data: bytes, out_format: str = "PNG") -> bytes:
 
 
 def crop_gif_bytes(data: bytes) -> bytes:
-    """Crop animated GIF using union bounding box across all frames and fit into 512x512."""
+    """Crop animated GIF using union bounding box across all frames, fit into 512x512, and speed up to <= 3s."""
     frames: List[Image.Image] = []
     durations: List[int] = []
     loop = 0
@@ -134,6 +152,8 @@ def crop_gif_bytes(data: bytes) -> bytes:
 
     if not frames:
         raise ValueError("Empty GIF")
+
+    durations = _speedup_durations_to_limit(durations, MAX_DURATION_SEC)
 
     union_bbox = compute_union_bbox(frames)
     if union_bbox is None:
@@ -226,19 +246,31 @@ def _decode_webm_frames(webm_bytes: bytes) -> Tuple[List[Image.Image], float]:
 
         if not frames:
             raise ValueError("No frames decoded from WebM")
-        return frames, max(1.0, min(30.0, fps))
+        return frames, max(1.0, min(60.0, fps))
 
 
 def _encode_webm_512(frames: List[Image.Image], fps: float, max_bytes: int = 250000) -> bytes:
-    """Encode RGBA 512x512 frames into Telegram-compliant transparent VP9 WebM (<= 3s, <= 256 KB)."""
+    """
+    Encode RGBA 512x512 frames into Telegram-compliant transparent VP9 WebM (<= 3s, <= 256 KB).
+    If total duration exceeds 2.95s, automatically speeds up playback (raises FPS up to 30 and
+    uniformly subsamples frames if needed) so the entire animation finishes within 3 seconds.
+    """
     ffmpeg_bin = _get_ffmpeg_bin()
 
-    target_fps = min(30.0, max(10.0, fps))
-    duration = len(frames) / target_fps
-    if duration > 2.95:
-        max_frames = max(1, int(round(2.95 * target_fps)))
-        step = len(frames) / float(max_frames)
-        frames = [frames[min(len(frames) - 1, int(round(i * step)))] for i in range(max_frames)]
+    orig_fps = max(1.0, fps)
+    duration = len(frames) / orig_fps
+
+    if duration > MAX_DURATION_SEC:
+        speed_factor = duration / MAX_DURATION_SEC
+        target_fps = orig_fps * speed_factor
+        if target_fps > 30.0:
+            # Keep max 30 fps for Telegram WebM and uniformly sample frames to preserve full motion
+            target_fps = 30.0
+            max_frames = max(1, int(round(MAX_DURATION_SEC * target_fps)))
+            step = len(frames) / float(max_frames)
+            frames = [frames[min(len(frames) - 1, int(round(i * step)))] for i in range(max_frames)]
+    else:
+        target_fps = min(30.0, max(10.0, orig_fps))
 
     with tempfile.TemporaryDirectory() as tmpdir:
         for idx, frame in enumerate(frames, start=1):
@@ -251,7 +283,7 @@ def _encode_webm_512(frames: List[Image.Image], fps: float, max_bytes: int = 250
             cmd = [
                 ffmpeg_bin,
                 "-y",
-                "-framerate", f"{target_fps:.2f}",
+                "-framerate", f"{target_fps:.3f}",
                 "-i", in_pattern,
                 "-c:v", "libvpx-vp9",
                 "-pix_fmt", "yuva420p",
@@ -259,7 +291,7 @@ def _encode_webm_512(frames: List[Image.Image], fps: float, max_bytes: int = 250
                 "-b:v", bitrate,
                 "-auto-alt-ref", "0",
                 "-an",
-                "-t", "2.95",
+                "-t", f"{MAX_DURATION_SEC:.2f}",
                 out_path,
             ]
             res = subprocess.run(cmd, capture_output=True, text=True)
@@ -276,7 +308,7 @@ def _encode_webm_512(frames: List[Image.Image], fps: float, max_bytes: int = 250
 
 
 def crop_webm_bytes(data: bytes) -> bytes:
-    """Crop WebM video sticker to edges (512x512) preserving full motion amplitude and transparency."""
+    """Crop WebM video sticker to edges (512x512), speed up if > 3s, and keep transparency."""
     frames, fps = _decode_webm_frames(data)
     union_bbox = compute_union_bbox(frames)
     if union_bbox is None:
@@ -292,8 +324,8 @@ def crop_webm_bytes(data: bytes) -> bytes:
 
 def gif_to_tgs_512(gif_bytes: bytes, max_bytes: int = 63500) -> bytes:
     """
-    Crop an animated GIF to 512x512 with motion amplitude and convert it into a valid
-    Telegram animated TGS (<= 64 KB) using crisp pixel-run vector rectangles.
+    Crop an animated GIF to 512x512 with motion amplitude, speed up to <= 3s if longer,
+    and convert into a valid Telegram animated TGS (<= 64 KB).
     """
     frames_rgba: List[Image.Image] = []
     durations: List[int] = []
@@ -305,6 +337,8 @@ def gif_to_tgs_512(gif_bytes: bytes, max_bytes: int = 63500) -> bytes:
 
     if not frames_rgba:
         raise ValueError("Empty GIF")
+
+    durations = _speedup_durations_to_limit(durations, MAX_DURATION_SEC)
 
     union_bbox = compute_union_bbox(frames_rgba)
     if union_bbox is None:
@@ -320,7 +354,8 @@ def gif_to_tgs_512(gif_bytes: bytes, max_bytes: int = 63500) -> bytes:
         step = len(fitted) / 45.0
         idxs = [min(len(fitted) - 1, int(round(i * step))) for i in range(45)]
         fitted = [fitted[i] for i in idxs]
-        durations = [max(30, int(round(durations[i] * step))) for i in idxs]
+        durations = [max(20, int(round(durations[i] * step))) for i in idxs]
+        durations = _speedup_durations_to_limit(durations, MAX_DURATION_SEC)
 
     gz = b""
     for grid in (64, 48, 36, 28, 24):
@@ -403,11 +438,13 @@ def gif_to_tgs_512(gif_bytes: bytes, max_bytes: int = 63500) -> bytes:
                 "bm": 0,
             })
 
+        # Ensure total frames at 30 fps never exceeds 88 frames (~2.93s)
+        total_op = min(max(1, cur_frame), int(MAX_DURATION_SEC * fps))
         lottie = {
             "v": "5.5.2",
             "fr": fps,
             "ip": 0,
-            "op": max(1, cur_frame),
+            "op": total_op,
             "w": 512,
             "h": 512,
             "nm": "GifTGS",
@@ -452,6 +489,72 @@ def _render_lottie_frames(lottie_dict: dict) -> List[Image.Image]:
     return rendered
 
 
+def _rescale_lottie_keyframes(obj, scale_time: float, ip_offset: float):
+    """Recursively rescale all keyframe times 't' in Lottie properties so animation speeds up cleanly."""
+    if isinstance(obj, dict):
+        if "t" in obj and isinstance(obj["t"], (int, float)):
+            obj["t"] = round((float(obj["t"]) - ip_offset) * scale_time, 3)
+        for v in obj.values():
+            _rescale_lottie_keyframes(v, scale_time, ip_offset)
+    elif isinstance(obj, list):
+        for item in obj:
+            _rescale_lottie_keyframes(item, scale_time, ip_offset)
+
+
+def _rescale_lottie_layer_timing(layer: dict, scale_time: float, ip_offset: float):
+    """Rescale layer in/out/start times and nested precomp layers."""
+    if not isinstance(layer, dict):
+        return
+    for key in ("ip", "op", "st"):
+        if key in layer and isinstance(layer[key], (int, float)):
+            layer[key] = round((float(layer[key]) - ip_offset) * scale_time, 3)
+    if "ks" in layer:
+        _rescale_lottie_keyframes(layer["ks"], scale_time, ip_offset)
+    if "shapes" in layer:
+        _rescale_lottie_keyframes(layer["shapes"], scale_time, ip_offset)
+    if "ef" in layer:
+        _rescale_lottie_keyframes(layer["ef"], scale_time, ip_offset)
+    if "masksProperties" in layer:
+        _rescale_lottie_keyframes(layer["masksProperties"], scale_time, ip_offset)
+
+
+def _enforce_lottie_3s_limit(data: dict, max_sec: float = MAX_DURATION_SEC) -> dict:
+    """
+    Check Lottie animation duration ((op - ip) / fr).
+    If duration > max_sec, speed up the animation proportionally so it finishes within max_sec
+    while preserving 60 fps compatibility for Telegram TGS.
+    """
+    fr = float(data.get("fr", 60) or 60)
+    ip = float(data.get("ip", 0) or 0)
+    op = float(data.get("op", 60) or 60)
+    total_frames = max(1.0, op - ip)
+    duration_sec = total_frames / fr
+
+    if duration_sec <= max_sec and ip == 0:
+        return data
+
+    target_fr = 60
+    if duration_sec > max_sec:
+        target_total_frames = round(max_sec * target_fr, 2)
+    else:
+        target_total_frames = round(duration_sec * target_fr, 2)
+
+    scale_time = target_total_frames / total_frames
+
+    for lyr in data.get("layers", []):
+        _rescale_lottie_layer_timing(lyr, scale_time, ip)
+
+    for asset in data.get("assets", []):
+        if isinstance(asset, dict) and "layers" in asset:
+            for sub_lyr in asset["layers"]:
+                _rescale_lottie_layer_timing(sub_lyr, scale_time, ip)
+
+    data["fr"] = target_fr
+    data["ip"] = 0
+    data["op"] = max(1, int(round(target_total_frames)))
+    return data
+
+
 def _wrap_and_transform_lottie(
     lottie_dict: dict,
     union_bbox: Tuple[int, int, int, int],
@@ -459,9 +562,11 @@ def _wrap_and_transform_lottie(
 ) -> dict:
     """
     Wrap top-level Lottie layers under a parent Null transform layer that crops
-    to union_bbox and scales proportionally to fit target_size x target_size centered.
+    to union_bbox, scales proportionally to fit target_size x target_size centered,
+    and enforces the <= 3s duration limit by speeding up if longer.
     """
     data = json.loads(json.dumps(lottie_dict))
+    data = _enforce_lottie_3s_limit(data, MAX_DURATION_SEC)
 
     x0, y0, x1, y1 = union_bbox
     bw = max(1.0, float(x1 - x0))
@@ -544,7 +649,8 @@ def _reencode_tgs_under_limit(lottie_dict: dict, max_bytes: int = 63500) -> byte
 
 def crop_tgs_or_json_bytes(data: bytes, is_tgs: bool = True) -> Tuple[bytes, bytes]:
     """
-    Crop a .tgs or Lottie .json file to edges (512x512) across all animation frames.
+    Crop a .tgs or Lottie .json file to edges (512x512) across all animation frames
+    and automatically speed up animations longer than 3 seconds to fit <= 3s.
     Returns (tgs_bytes, json_bytes).
     """
     if is_tgs:
