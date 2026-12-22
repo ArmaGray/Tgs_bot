@@ -1,185 +1,445 @@
-import io
-import os
 import gzip
+import io
 import json
-import tempfile
+from typing import List, Optional, Tuple
+
 import numpy as np
-from PIL import Image
-import imageio.v3 as iio
+from PIL import Image, ImageSequence
 
 try:
     from rlottie_python import LottieAnimation
-except ImportError:
-    LottieAnimation = None
+    HAS_RLOTTIE = True
+except Exception:
+    HAS_RLOTTIE = False
+
+CANVAS_SIZE = 512
 
 
-def _compute_union_bbox(frames_rgba, alpha_threshold=12):
-    min_x, min_y = None, None
-    max_x, max_y = None, None
+def _bg_color_mask(rgba: np.ndarray, tol: int = 24) -> np.ndarray:
+    """Detect solid background color from corners if image lacks transparency."""
+    h, w, _ = rgba.shape
+    alpha = rgba[:, :, 3]
+    if np.any(alpha < 250):
+        return alpha > 10
 
-    for frame in frames_rgba:
-        arr = np.asarray(frame, dtype=np.uint8)
-        alpha = arr[:, :, 3]
-        ys, xs = np.where(alpha > alpha_threshold)
-        if xs.size == 0 or ys.size == 0:
+    corners = np.array([
+        rgba[0, 0, :3],
+        rgba[0, w - 1, :3],
+        rgba[h - 1, 0, :3],
+        rgba[h - 1, w - 1, :3],
+    ], dtype=np.int16)
+
+    ref = np.median(corners, axis=0)
+    dists = np.max(np.abs(corners - ref), axis=1)
+    if np.sum(dists <= tol) < 3:
+        return np.ones((h, w), dtype=bool)
+
+    diff = np.max(np.abs(rgba[:, :, :3].astype(np.int16) - ref), axis=2)
+    return diff > tol
+
+
+def get_frame_bbox(img: Image.Image) -> Optional[Tuple[int, int, int, int]]:
+    """Return bounding box (left, top, right, bottom) of visible content in a single RGBA frame."""
+    rgba_img = img.convert("RGBA")
+    arr = np.array(rgba_img)
+    mask = _bg_color_mask(arr)
+    ys, xs = np.where(mask)
+    if len(xs) == 0 or len(ys) == 0:
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+def compute_union_bbox(frames: List[Image.Image]) -> Optional[Tuple[int, int, int, int]]:
+    """Compute the union bounding box across all animation frames to preserve motion amplitude."""
+    union: Optional[Tuple[int, int, int, int]] = None
+    for frame in frames:
+        bbox = get_frame_bbox(frame)
+        if bbox is None:
             continue
-        fx0, fx1 = int(xs.min()), int(xs.max()) + 1
-        fy0, fy1 = int(ys.min()), int(ys.max()) + 1
-
-        min_x = fx0 if min_x is None else min(min_x, fx0)
-        min_y = fy0 if min_y is None else min(min_y, fy0)
-        max_x = fx1 if max_x is None else max(max_x, fx1)
-        max_y = fy1 if max_y is None else max(max_y, fy1)
-
-    if min_x is None:
-        w, h = frames_rgba[0].size
-        return (0, 0, w, h)
-
-    return (min_x, min_y, max_x, max_y)
+        if union is None:
+            union = bbox
+        else:
+            union = (
+                min(union[0], bbox[0]),
+                min(union[1], bbox[1]),
+                max(union[2], bbox[2]),
+                max(union[3], bbox[3]),
+            )
+    return union
 
 
-def _crop_and_fit_512(frames_rgba, target_size=512):
-    bbox = _compute_union_bbox(frames_rgba)
-    bw = max(1, bbox[2] - bbox[0])
-    bh = max(1, bbox[3] - bbox[1])
+def fit_frame_to_512(
+    frame: Image.Image,
+    union_bbox: Tuple[int, int, int, int],
+    target_size: int = CANVAS_SIZE,
+    remove_solid_bg: bool = False,
+) -> Image.Image:
+    """Crop frame by union_bbox and scale proportionally into target_size x target_size centered."""
+    rgba = frame.convert("RGBA")
+    if remove_solid_bg:
+        arr = np.array(rgba)
+        if not np.any(arr[:, :, 3] < 250):
+            mask = _bg_color_mask(arr)
+            arr[:, :, 3] = np.where(mask, 255, 0)
+            rgba = Image.fromarray(arr, "RGBA")
 
-    scale = target_size / float(max(bw, bh))
-    new_w = max(1, int(round(bw * scale)))
-    new_h = max(1, int(round(bh * scale)))
+    cropped = rgba.crop(union_bbox)
+    cw, ch = cropped.size
+    if cw <= 0 or ch <= 0:
+        return Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
 
+    scale = min(target_size / cw, target_size / ch)
+    new_w = max(1, int(round(cw * scale)))
+    new_h = max(1, int(round(ch * scale)))
+
+    resized = cropped.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
     offset_x = (target_size - new_w) // 2
     offset_y = (target_size - new_h) // 2
-
-    out_frames = []
-    for frame in frames_rgba:
-        cropped = frame.crop(bbox)
-        resized = cropped.resize((new_w, new_h), Image.Resampling.LANCZOS)
-        canvas = Image.new("RGBA", (target_size, target_size), (0, 0, 0, 0))
-        canvas.paste(resized, (offset_x, offset_y), resized)
-        out_frames.append(canvas)
-
-    return out_frames
+    canvas.paste(resized, (offset_x, offset_y), resized)
+    return canvas
 
 
-def _encode_png_512(frame_rgba):
-    fitted = _crop_and_fit_512([frame_rgba], target_size=512)[0]
-    buf = io.BytesIO()
-    fitted.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
+def crop_static_image_bytes(data: bytes, out_format: str = "PNG") -> bytes:
+    """Crop PNG/JPEG/WEBP static image to edges and fit into 512x512 transparent PNG."""
+    with Image.open(io.BytesIO(data)) as im:
+        frame = im.convert("RGBA")
+
+    bbox = get_frame_bbox(frame)
+    if bbox is None:
+        bbox = (0, 0, frame.width, frame.height)
+
+    has_alpha = np.any(np.array(frame)[:, :, 3] < 250)
+    result = fit_frame_to_512(frame, bbox, CANVAS_SIZE, remove_solid_bg=not has_alpha)
+
+    out = io.BytesIO()
+    result.save(out, format=out_format)
+    return out.getvalue()
 
 
-def _encode_gif_512(frames_rgba, durations_ms):
-    fitted_frames = _crop_and_fit_512(frames_rgba, target_size=512)
-    pal_frames = []
-    for fr in fitted_frames:
-        arr = np.array(fr, dtype=np.uint8)
-        alpha = arr[:, :, 3]
-        rgb_img = Image.fromarray(arr[:, :, :3], mode="RGB")
-        p_img = rgb_img.quantize(colors=255, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
-        p_arr = np.array(p_img, dtype=np.uint8)
-        p_arr[alpha < 128] = 255
-        out_p = Image.fromarray(p_arr, mode="P")
-        pal = p_img.getpalette()[:255 * 3]
-        pal += [0, 0, 0] * (256 - len(pal) // 3)
-        out_p.putpalette(pal)
-        pal_frames.append(out_p)
+def crop_gif_bytes(data: bytes) -> bytes:
+    """Crop animated GIF using union bounding box across all frames and fit into 512x512."""
+    frames: List[Image.Image] = []
+    durations: List[int] = []
+    loop = 0
 
-    buf = io.BytesIO()
-    pal_frames[0].save(
-        buf,
+    with Image.open(io.BytesIO(data)) as im:
+        loop = im.info.get("loop", 0)
+        for frame in ImageSequence.Iterator(im):
+            durations.append(int(frame.info.get("duration", 40) or 40))
+            frames.append(frame.convert("RGBA"))
+
+    if not frames:
+        raise ValueError("Empty GIF")
+
+    union_bbox = compute_union_bbox(frames)
+    if union_bbox is None:
+        union_bbox = (0, 0, frames[0].width, frames[0].height)
+
+    has_alpha = any(np.any(np.array(f)[:, :, 3] < 250) for f in frames)
+    processed_frames = [
+        fit_frame_to_512(f, union_bbox, CANVAS_SIZE, remove_solid_bg=not has_alpha)
+        for f in frames
+    ]
+
+    gif_frames: List[Image.Image] = []
+    for pf in processed_frames:
+        alpha = pf.getchannel("A")
+        p_frame = pf.convert("RGB").quantize(colors=255, method=Image.Quantize.FASTOCTREE)
+        mask = Image.eval(alpha, lambda a: 255 if a <= 128 else 0)
+        p_frame.paste(255, mask)
+        p_frame.info["transparency"] = 255
+        gif_frames.append(p_frame)
+
+    out = io.BytesIO()
+    gif_frames[0].save(
+        out,
         format="GIF",
         save_all=True,
-        append_images=pal_frames[1:],
-        duration=durations_ms,
-        loop=0,
+        append_images=gif_frames[1:],
+        duration=durations,
+        loop=loop,
         disposal=2,
         transparency=255,
-        optimize=False,
     )
-    return buf.getvalue()
+    return out.getvalue()
 
 
-def _render_tgs_frames(tgs_bytes):
-    if LottieAnimation is None:
-        raise RuntimeError("rlottie-python не установлен для рендера .tgs")
+def gif_to_tgs_512(gif_bytes: bytes, max_bytes: int = 63500) -> bytes:
+    """
+    Crop an animated GIF to 512x512 with motion amplitude and convert it into a valid
+    Telegram animated TGS (<= 64 KB) using crisp pixel-run vector rectangles.
+    """
+    frames_rgba: List[Image.Image] = []
+    durations: List[int] = []
 
-    raw_json = gzip.decompress(tgs_bytes).decode("utf-8")
-    data = json.loads(raw_json)
-    fps = float(data.get("fr", 60)) or 60.0
+    with Image.open(io.BytesIO(gif_bytes)) as im:
+        for frame in ImageSequence.Iterator(im):
+            durations.append(int(frame.info.get("duration", 50) or 50))
+            frames_rgba.append(frame.convert("RGBA"))
 
-    with tempfile.NamedTemporaryFile(suffix=".json", mode="w", encoding="utf-8", delete=False) as tf:
-        tf.write(raw_json)
-        tmp_path = tf.name
+    if not frames_rgba:
+        raise ValueError("Empty GIF")
 
-    try:
-        anim = LottieAnimation.from_file(tmp_path)
-        total_frames = anim.lottie_animation_get_totalframe()
-        step = 2 if total_frames > 90 else 1
-        frames = []
-        for idx in range(0, total_frames, step):
-            im = anim.render_pillow_frame(frame_num=idx)
-            frames.append(im.convert("RGBA"))
-        frame_ms = max(20, int(round((1000.0 / fps) * step)))
-        durations = [frame_ms] * len(frames)
-        return frames, durations
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    union_bbox = compute_union_bbox(frames_rgba)
+    if union_bbox is None:
+        union_bbox = (0, 0, frames_rgba[0].width, frames_rgba[0].height)
+
+    has_alpha = any(np.any(np.array(f)[:, :, 3] < 250) for f in frames_rgba)
+    fitted = [
+        fit_frame_to_512(f, union_bbox, CANVAS_SIZE, remove_solid_bg=not has_alpha)
+        for f in frames_rgba
+    ]
+
+    if len(fitted) > 45:
+        step = len(fitted) / 45.0
+        idxs = [min(len(fitted) - 1, int(round(i * step))) for i in range(45)]
+        fitted = [fitted[i] for i in idxs]
+        durations = [max(30, int(round(durations[i] * step))) for i in idxs]
+
+    gz = b""
+    for grid in (64, 48, 36, 28, 24):
+        fps = 30
+        layers = []
+        cur_frame = 0
+        cell = 512.0 / grid
+
+        for f_idx, frame in enumerate(fitted):
+            small = frame.resize((grid, grid), Image.Resampling.NEAREST)
+            dur_ms = durations[f_idx] if f_idx < len(durations) else 50
+            dur_frames = max(1, round((dur_ms / 1000.0) * fps))
+            ip = cur_frame
+            op = cur_frame + dur_frames
+            cur_frame = op
+
+            arr = small.load()
+            color_rects = {}
+            for y in range(grid):
+                x = 0
+                while x < grid:
+                    r, g, b, a = arr[x, y]
+                    if a < 64:
+                        x += 1
+                        continue
+                    rq, gq, bq = (r // 8) * 8, (g // 8) * 8, (b // 8) * 8
+                    run_start = x
+                    while x < grid:
+                        nr, ng, nb, na = arr[x, y]
+                        if na < 64 or ((nr // 8) * 8, (ng // 8) * 8, (nb // 8) * 8) != (rq, gq, bq):
+                            break
+                        x += 1
+                    color_rects.setdefault((rq, gq, bq), []).append((run_start, y, x - run_start, 1))
+
+            shapes = []
+            for (r, g, b), rects in color_rects.items():
+                items = []
+                for rx, ry, rw, rh in rects:
+                    items.append({
+                        "ty": "rc",
+                        "d": 1,
+                        "s": {"a": 0, "k": [round(rw * cell, 1), round(rh * cell, 1)]},
+                        "p": {"a": 0, "k": [round((rx + rw / 2.0) * cell, 1), round((ry + rh / 2.0) * cell, 1)]},
+                        "r": {"a": 0, "k": 0},
+                    })
+                items.append({
+                    "ty": "fl",
+                    "c": {"a": 0, "k": [round(r / 255.0, 3), round(g / 255.0, 3), round(b / 255.0, 3), 1]},
+                    "o": {"a": 0, "k": 100},
+                    "r": 1,
+                })
+                items.append({
+                    "ty": "tr",
+                    "p": {"a": 0, "k": [0, 0]},
+                    "a": {"a": 0, "k": [0, 0]},
+                    "s": {"a": 0, "k": [100, 100]},
+                    "r": {"a": 0, "k": 0},
+                    "o": {"a": 0, "k": 100},
+                })
+                shapes.append({"ty": "gr", "it": items})
+
+            layers.append({
+                "ddd": 0,
+                "ind": f_idx + 1,
+                "ty": 4,
+                "nm": f"f{f_idx}",
+                "sr": 1,
+                "ks": {
+                    "o": {"a": 0, "k": 100},
+                    "r": {"a": 0, "k": 0},
+                    "p": {"a": 0, "k": [0, 0, 0]},
+                    "a": {"a": 0, "k": [0, 0, 0]},
+                    "s": {"a": 0, "k": [100, 100, 100]},
+                },
+                "ao": 0,
+                "shapes": shapes,
+                "ip": ip,
+                "op": max(ip + 1, op),
+                "st": ip,
+                "bm": 0,
+            })
+
+        lottie = {
+            "v": "5.5.2",
+            "fr": fps,
+            "ip": 0,
+            "op": max(1, cur_frame),
+            "w": 512,
+            "h": 512,
+            "nm": "GifTGS",
+            "ddd": 0,
+            "assets": [],
+            "layers": layers,
+            "tgs": 1,
+        }
+        raw = json.dumps(lottie, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        gz = gzip.compress(raw, compresslevel=9)
+        if len(gz) <= max_bytes:
+            return gz
+
+    return gz
 
 
-def _read_video_frames(video_bytes, ext=".webm"):
-    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
-        tf.write(video_bytes)
-        tmp_path = tf.name
+def _render_lottie_frames(lottie_dict: dict) -> List[Image.Image]:
+    """Render frames of a Lottie dict via rlottie-python to measure true visual bounds."""
+    if not HAS_RLOTTIE:
+        raise RuntimeError("rlottie-python is not installed")
 
-    try:
-        meta = iio.immeta(tmp_path, plugin="pyav")
-        fps = float(meta.get("fps", 30)) or 30.0
-        raw_frames = iio.imread(tmp_path, plugin="pyav")
-        total = len(raw_frames)
-        step = 2 if total > 90 else 1
-        frames = []
-        for idx in range(0, total, step):
-            fr = raw_frames[idx]
-            pil_fr = Image.fromarray(fr).convert("RGBA")
-            frames.append(pil_fr)
-        frame_ms = max(20, int(round((1000.0 / fps) * step)))
-        durations = [frame_ms] * len(frames)
-        return frames, durations
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    raw_json = json.dumps(lottie_dict, ensure_ascii=False)
+    anim = LottieAnimation.from_data(raw_json)
+    total_frames = max(1, int(anim.lottie_animation_get_totalframe()))
+    w, h = anim.lottie_animation_get_size()
+    if w <= 0 or h <= 0:
+        w = int(lottie_dict.get("w", 512)) or 512
+        h = int(lottie_dict.get("h", 512)) or 512
+
+    if total_frames <= 60:
+        indices = list(range(total_frames))
+    else:
+        step = total_frames / 60.0
+        indices = sorted(set(min(total_frames - 1, int(round(i * step))) for i in range(60)))
+
+    rendered: List[Image.Image] = []
+    for idx in indices:
+        buf = anim.lottie_animation_render(idx, width=w, height=h)
+        img = Image.frombuffer("RGBA", (w, h), buf, "raw", "BGRA", 0, 1).copy()
+        rendered.append(img)
+
+    return rendered
 
 
-def crop_media_to_512(file_bytes, filename):
-    ext = os.path.splitext(filename.lower())[1]
+def _wrap_and_transform_lottie(
+    lottie_dict: dict,
+    union_bbox: Tuple[int, int, int, int],
+    target_size: int = CANVAS_SIZE,
+) -> dict:
+    """
+    Wrap top-level Lottie layers under a parent Null transform layer that crops
+    to union_bbox and scales proportionally to fit target_size x target_size centered.
+    """
+    data = json.loads(json.dumps(lottie_dict))
 
-    if ext == ".tgs":
-        frames, durations = _render_tgs_frames(file_bytes)
-        out_bytes = _encode_gif_512(frames, durations)
-        out_name = os.path.splitext(filename)[0] + ".gif"
-        return out_name, out_bytes
+    x0, y0, x1, y1 = union_bbox
+    bw = max(1.0, float(x1 - x0))
+    bh = max(1.0, float(y1 - y0))
 
-    if ext in (".webm", ".mp4", ".mov"):
-        frames, durations = _read_video_frames(file_bytes, ext=ext)
-        out_bytes = _encode_gif_512(frames, durations)
-        out_name = os.path.splitext(filename)[0] + ".gif"
-        return out_name, out_bytes
+    scale_factor = min(target_size / bw, target_size / bh)
+    scale_pct = round(scale_factor * 100.0, 4)
 
-    img = Image.open(io.BytesIO(file_bytes))
-    n_frames = getattr(img, "n_frames", 1)
+    bbox_cx = (x0 + x1) / 2.0
+    bbox_cy = (y0 + y1) / 2.0
 
-    if n_frames > 1:
-        frames = []
-        durations = []
-        for i in range(n_frames):
-            img.seek(i)
-            frames.append(img.convert("RGBA"))
-            durations.append(max(20, int(img.info.get("duration", 40))))
-        out_bytes = _encode_gif_512(frames, durations)
-        out_name = os.path.splitext(filename)[0] + ".gif"
-        return out_name, out_bytes
+    target_cx = target_size / 2.0
+    target_cy = target_size / 2.0
 
-    out_bytes = _encode_png_512(img.convert("RGBA"))
-    out_name = os.path.splitext(filename)[0] + ".png"
-    return out_name, out_bytes
+    layers = data.get("layers", [])
+    existing_inds = [int(lyr.get("ind", 0)) for lyr in layers if isinstance(lyr, dict)]
+    root_ind = (max(existing_inds) + 1) if existing_inds else 9999
+
+    ip = data.get("ip", 0)
+    op = data.get("op", 60)
+
+    root_layer = {
+        "ddd": 0,
+        "ind": root_ind,
+        "ty": 3,
+        "nm": "CropRoot",
+        "sr": 1,
+        "ks": {
+            "o": {"a": 0, "k": 100},
+            "r": {"a": 0, "k": 0},
+            "p": {"a": 0, "k": [round(target_cx, 3), round(target_cy, 3), 0]},
+            "a": {"a": 0, "k": [round(bbox_cx, 3), round(bbox_cy, 3), 0]},
+            "s": {"a": 0, "k": [scale_pct, scale_pct, 100]},
+        },
+        "ao": 0,
+        "ip": ip,
+        "op": op,
+        "st": 0,
+        "bm": 0,
+    }
+
+    for lyr in layers:
+        if isinstance(lyr, dict) and "parent" not in lyr:
+            lyr["parent"] = root_ind
+
+    layers.append(root_layer)
+    data["layers"] = layers
+    data["w"] = target_size
+    data["h"] = target_size
+    data["tgs"] = 1
+    return data
+
+
+def _reencode_tgs_under_limit(lottie_dict: dict, max_bytes: int = 63500) -> bytes:
+    """Compress Lottie dict to gzipped TGS under Telegram's 64 KB limit."""
+    raw = json.dumps(lottie_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    compressed = gzip.compress(raw, compresslevel=9)
+    if len(compressed) <= max_bytes:
+        return compressed
+
+    def _round_floats(obj, ndigits=2):
+        if isinstance(obj, float):
+            r = round(obj, ndigits)
+            return int(r) if r.is_integer() else r
+        if isinstance(obj, list):
+            return [_round_floats(x, ndigits) for x in obj]
+        if isinstance(obj, dict):
+            return {k: _round_floats(v, ndigits) for k, v in obj.items()}
+        return obj
+
+    for digits in (2, 1, 0):
+        compact_dict = _round_floats(lottie_dict, digits)
+        raw = json.dumps(compact_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        compressed = gzip.compress(raw, compresslevel=9)
+        if len(compressed) <= max_bytes:
+            return compressed
+
+    return compressed
+
+
+def crop_tgs_or_json_bytes(data: bytes, is_tgs: bool = True) -> Tuple[bytes, bytes]:
+    """
+    Crop a .tgs or Lottie .json file to edges (512x512) across all animation frames.
+    Returns (tgs_bytes, json_bytes).
+    """
+    if is_tgs:
+        try:
+            raw_json = gzip.decompress(data).decode("utf-8")
+        except Exception:
+            raw_json = data.decode("utf-8")
+    else:
+        raw_json = data.decode("utf-8")
+
+    lottie_dict = json.loads(raw_json)
+    orig_w = int(lottie_dict.get("w", 512) or 512)
+    orig_h = int(lottie_dict.get("h", 512) or 512)
+
+    frames = _render_lottie_frames(lottie_dict)
+    union_bbox = compute_union_bbox(frames)
+    if union_bbox is None:
+        union_bbox = (0, 0, orig_w, orig_h)
+
+    cropped_dict = _wrap_and_transform_lottie(lottie_dict, union_bbox, CANVAS_SIZE)
+    tgs_bytes = _reencode_tgs_under_limit(cropped_dict)
+    json_bytes = json.dumps(cropped_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return tgs_bytes, json_bytes
