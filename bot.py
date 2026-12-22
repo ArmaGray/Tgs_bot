@@ -7,12 +7,13 @@ import os
 import random
 import re
 import string
+import urllib.request
 import zipfile
 from typing import Dict, List, Optional, Tuple
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramConflictError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -38,27 +39,32 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-WEBHOOK_HOST = os.getenv("WEBHOOK_HOST", "").strip()
+WEBHOOK_HOST = (
+    os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    or os.getenv("WEBHOOK_HOST", "").strip()
+    or os.getenv("SELF_URL", "").strip()
+)
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "/webhook").strip()
 PORT = int(os.getenv("PORT", "10000"))
 
-ALLOWED_IDS_RAW = os.getenv("ALLOWED_USER_IDS", "473133388,6829293240").strip()
+ALLOWED_IDS_RAW = (
+    os.getenv("ALLOWED_USER_IDS", "").strip()
+    or os.getenv("ALLOWED_USERS", "473133388,6829293240").strip()
+)
 ALLOWED_USER_IDS = {
     int(uid.strip()) for uid in ALLOWED_IDS_RAW.split(",") if uid.strip().isdigit()
 }
 
 PACK_LINK_RE = re.compile(
-    r"(?:https?://)?(?:t\.me|telegram\.me)/(?:addstickers|addemoji)/([A-Za-z0-9_]+)",
+    r"(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/(?:addstickers|addemoji)/([A-Za-z0-9_]+)",
     re.IGNORECASE,
 )
 
 MAX_EMOJI_PER_SET = 200
 MAX_STICKERS_PER_SET = 120
-
 DEFAULT_EMOJIS = ["✨"]
 
 router = Router()
-
 PENDING_BATCHES: Dict[int, dict] = {}
 
 
@@ -265,13 +271,6 @@ PreparedItem = Tuple[str, bytes, str]
 
 
 def prepare_single_item_for_pack(filename: str, data: bytes) -> PreparedItem:
-    """
-    Crop item to 512x512 with full motion amplitude and return a Telegram-compatible
-    sticker/emoji asset:
-      - .tgs / .json -> .tgs ("animated")
-      - .gif -> .tgs ("animated")
-      - .png / .jpg / .jpeg / .webp -> .png ("static")
-    """
     base, ext = os.path.splitext(filename)
     ext_low = ext.lower()
 
@@ -295,7 +294,6 @@ def prepare_single_item_for_pack(filename: str, data: bytes) -> PreparedItem:
 
 
 def prepare_zip_items(zip_bytes: bytes) -> Tuple[List[PreparedItem], List[str]]:
-    """Extract and crop all supported files from ZIP into 512x512 assets."""
     supported_exts = {".tgs", ".json", ".png", ".jpg", ".jpeg", ".webp", ".gif"}
     items: List[PreparedItem] = []
     errors: List[str] = []
@@ -355,7 +353,6 @@ async def download_tg_file(bot: Bot, file_id: str) -> bytes:
 async def prepare_pack_link_items(
     bot: Bot, pack_name: str
 ) -> Tuple[List[PreparedItem], int, List[str]]:
-    """Download and crop all stickers/emojis from a Telegram pack link."""
     sticker_set = await bot.get_sticker_set(pack_name)
     stickers = sticker_set.stickers
     items: List[PreparedItem] = []
@@ -386,7 +383,6 @@ async def prepare_pack_link_items(
 # TELEGRAM SET CREATOR (WITH AUTO-SPLITTING)
 # ==========================================
 async def _tg_call_with_retry(coro_factory):
-    """Execute a Telegram Bot API call with automatic FloodWait retry."""
     for attempt in range(5):
         try:
             return await coro_factory()
@@ -405,12 +401,6 @@ async def create_telegram_sets_from_items(
     base_title: str,
     status_msg: Message,
 ) -> List[Tuple[str, str, int]]:
-    """
-    Create one or multiple Telegram sticker/emoji sets (all 512x512).
-    Automatically splits into multiple sets if items exceed Telegram's per-set cap
-    (200 for custom_emoji, 120 for regular stickers).
-    Returns list of (set_title, share_url, count).
-    """
     me = await bot.get_me()
     bot_username = me.username
 
@@ -866,20 +856,75 @@ async def handle_document(message: Message, bot: Bot, state: FSMContext):
 
 
 # ==========================================
-# WEBHOOK & RENDER HEALTHCHECK SERVER
+# WEBHOOK / POLLING & RENDER HEALTHCHECK SERVER
 # ==========================================
 async def health_handler(request: web.Request) -> web.Response:
     return web.Response(text="OK", status=200)
 
 
-async def on_startup(bot: Bot):
-    if WEBHOOK_HOST:
-        webhook_url = f"{WEBHOOK_HOST.rstrip('/')}{WEBHOOK_PATH}"
-        await bot.set_webhook(webhook_url, drop_pending_updates=True)
-        logger.info("Webhook set to %s", webhook_url)
-    else:
-        await bot.delete_webhook(drop_pending_updates=True)
-        logger.info("WEBHOOK_HOST not set; polling mode fallback")
+async def self_ping_task():
+    await asyncio.sleep(25)
+    while True:
+        if WEBHOOK_HOST:
+            try:
+                def _ping():
+                    req = urllib.request.Request(
+                        WEBHOOK_HOST, headers={"User-Agent": "RenderKeepAlive/1.0"}
+                    )
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        resp.read()
+
+                await asyncio.to_thread(_ping)
+            except Exception as exc:
+                logger.debug("KeepAlive ping warning: %s", exc)
+        await asyncio.sleep(480)
+
+
+async def on_startup_webhook(bot: Bot):
+    webhook_url = f"{WEBHOOK_HOST.rstrip('/')}{WEBHOOK_PATH}"
+    await bot.set_webhook(webhook_url, drop_pending_updates=False)
+    asyncio.create_task(self_ping_task())
+    logger.info("Webhook mode enabled at %s", webhook_url)
+
+
+async def run_polling_safe(bot: Bot, dp: Dispatcher):
+    # Wait briefly on startup so an older Render deploy container shuts down cleanly
+    await asyncio.sleep(4)
+    await bot.delete_webhook(drop_pending_updates=False)
+
+    backoff = 4.0
+    while True:
+        try:
+            logger.info("Starting polling...")
+            await dp.start_polling(bot, handle_signals=False)
+            break
+        except TelegramConflictError:
+            logger.warning(
+                "TelegramConflictError: another instance is active. Retrying in %.1fs...",
+                backoff,
+            )
+            await asyncio.sleep(backoff)
+            backoff = min(25.0, backoff * 1.5)
+        except Exception as exc:
+            logger.exception("Polling error: %s. Retrying in 5s...", exc)
+            await asyncio.sleep(5.0)
+
+
+async def run_polling_with_http(bot: Bot, dp: Dispatcher):
+    app = web.Application()
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
+    await site.start()
+    logger.info("Health server listening on port %s", PORT)
+
+    try:
+        await run_polling_safe(bot, dp)
+    finally:
+        await runner.cleanup()
 
 
 def main():
@@ -889,11 +934,11 @@ def main():
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
-    dp.startup.register(on_startup)
 
     if WEBHOOK_HOST:
         from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
+        dp.startup.register(on_startup_webhook)
         app = web.Application()
         app.router.add_get("/", health_handler)
         app.router.add_get("/health", health_handler)
@@ -902,7 +947,7 @@ def main():
         setup_application(app, dp, bot=bot)
         web.run_app(app, host="0.0.0.0", port=PORT)
     else:
-        asyncio.run(dp.start_polling(bot))
+        asyncio.run(run_polling_with_http(bot, dp))
 
 
 if __name__ == "__main__":
