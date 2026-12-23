@@ -31,7 +31,7 @@ def _get_ffmpeg():
     return FFMPEG_BIN
 
 
-def _run_ffmpeg(cmd, timeout=25):
+def _run_ffmpeg(cmd, timeout=18):
     proc = subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -40,7 +40,7 @@ def _run_ffmpeg(cmd, timeout=25):
         timeout=timeout,
     )
     if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="ignore")[-400:]
+        err = proc.stderr.decode("utf-8", errors="ignore")[-300:]
         raise RuntimeError(f"FFmpeg error: {err}")
     return proc
 
@@ -114,7 +114,7 @@ def _fit_single_image_to_512(img_rgba):
         nh = 512
         nw = max(1, min(512, int(round(cw * (512.0 / ch)))))
 
-    resized = cropped.resize((nw, nh), Image.Resampling.LANCZOS)
+    resized = cropped.resize((nw, nh), Image.Resampling.BILINEAR)
     canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
     canvas.paste(resized, ((512 - nw) // 2, (512 - nh) // 2), resized)
     return canvas
@@ -122,16 +122,16 @@ def _fit_single_image_to_512(img_rgba):
 
 def _compress_png_under_64k(canvas_rgba):
     buf = io.BytesIO()
-    canvas_rgba.save(buf, format="PNG", optimize=True, compress_level=9)
+    canvas_rgba.save(buf, format="PNG", optimize=False, compress_level=6)
     data = buf.getvalue()
     if len(data) <= MAX_BYTES_64K:
         return data
 
     out = data
-    for colors in (256, 192, 128, 96, 64, 48, 32, 24, 16, 12, 8):
+    for colors in (256, 128, 64, 32, 16, 8):
         q = canvas_rgba.quantize(colors=colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
         b = io.BytesIO()
-        q.save(b, format="PNG", optimize=True, compress_level=9)
+        q.save(b, format="PNG", optimize=False, compress_level=6)
         out = b.getvalue()
         if len(out) <= MAX_BYTES_64K:
             return out
@@ -176,12 +176,12 @@ def _compute_lottie_union_bbox(lottie_dict, alpha_threshold=10):
     op = float(lottie_dict.get("op") or 60.0)
     total_frames = max(1, int(round(op - ip)))
 
-    probe_size = 192
+    probe_size = 128
     scale_probe = probe_size / float(max(1, max(w, h)))
-    pw = max(32, int(round(w * scale_probe)))
-    ph = max(32, int(round(h * scale_probe)))
+    pw = max(24, int(round(w * scale_probe)))
+    ph = max(24, int(round(h * scale_probe)))
 
-    step = max(1, int(math.ceil(total_frames / 36.0)))
+    step = max(1, int(math.ceil(total_frames / 16.0)))
     indices = list(range(0, total_frames, step))
 
     raw_bytes = json.dumps(lottie_dict, separators=(",", ":")).encode("utf-8")
@@ -251,8 +251,6 @@ def _transform_lottie_to_512(lottie_dict):
 
     cx = (x0 + x1) / 2.0
     cy = (y0 + y1) / 2.0
-    new_cx = 256.0
-    new_cy = 256.0
 
     layers = lottie_dict.get("layers", [])
     used_inds = {ly.get("ind") for ly in layers if isinstance(ly, dict) and "ind" in ly}
@@ -273,7 +271,7 @@ def _transform_lottie_to_512(lottie_dict):
         "ks": {
             "o": {"a": 0, "k": 100},
             "r": {"a": 0, "k": 0},
-            "p": {"a": 0, "k": [round(new_cx, 2), round(new_cy, 2), 0]},
+            "p": {"a": 0, "k": [256, 256, 0]},
             "a": {"a": 0, "k": [round(cx, 2), round(cy, 2), 0]},
             "s": {"a": 0, "k": [round(scale_factor * 100.0, 2), round(scale_factor * 100.0, 2), 100]},
         },
@@ -292,7 +290,7 @@ def _transform_lottie_to_512(lottie_dict):
     for dec in (2, 1, 0):
         cleaned = _round_lottie_floats(lottie_dict, dec)
         raw = json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        gz = gzip.compress(raw, compresslevel=9)
+        gz = gzip.compress(raw, compresslevel=6)
         if len(gz) <= MAX_BYTES_64K:
             return gz
 
@@ -302,16 +300,14 @@ def _transform_lottie_to_512(lottie_dict):
 def _encode_frames_to_webm_under_64k(frames_rgba, fps=30):
     ffmpeg = _get_ffmpeg()
     with tempfile.TemporaryDirectory() as tmpdir:
-        for i, img in enumerate(frames_rgba):
-            img.save(os.path.join(tmpdir, f"f_{i:04d}.png"), format="PNG", compress_level=1)
+        raw_pipe = bytearray()
+        for img in frames_rgba:
+            raw_pipe.extend(img.tobytes())
 
         out_path = os.path.join(tmpdir, "out.webm")
         attempts = [
-            (36, "130k"),
-            (44, "95k"),
-            (50, "70k"),
-            (55, "50k"),
-            (60, "36k"),
+            (46, "85k"),
+            (56, "48k"),
             (63, "26k"),
         ]
         last_bytes = None
@@ -320,8 +316,11 @@ def _encode_frames_to_webm_under_64k(frames_rgba, fps=30):
                 ffmpeg,
                 "-y",
                 "-threads", "1",
-                "-framerate", str(fps),
-                "-i", os.path.join(tmpdir, "f_%04d.png"),
+                "-f", "rawvideo",
+                "-pix_fmt", "rgba",
+                "-s", "512x512",
+                "-r", str(fps),
+                "-i", "pipe:0",
                 "-c:v", "libvpx-vp9",
                 "-pix_fmt", "yuva420p",
                 "-r", str(fps),
@@ -333,7 +332,16 @@ def _encode_frames_to_webm_under_64k(frames_rgba, fps=30):
                 "-an",
                 out_path,
             ]
-            _run_ffmpeg(cmd, timeout=25)
+            proc = subprocess.run(
+                cmd,
+                input=bytes(raw_pipe),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=18,
+            )
+            if proc.returncode != 0:
+                err = proc.stderr.decode("utf-8", errors="ignore")[-300:]
+                raise RuntimeError(f"FFmpeg encode error: {err}")
             with open(out_path, "rb") as f:
                 last_bytes = f.read()
             if len(last_bytes) <= MAX_BYTES_64K:
@@ -349,54 +357,50 @@ def _process_video_to_webm(file_bytes, ext=".webm"):
         with open(in_path, "wb") as f:
             f.write(file_bytes)
 
-        frames_dir = os.path.join(tmpdir, "raw")
-        os.makedirs(frames_dir, exist_ok=True)
+        probe_cmd = [
+            ffmpeg,
+            "-y",
+            "-threads", "1",
+        ]
         if ext == ".webm":
-            extract_cmd = [
-                ffmpeg,
-                "-y",
-                "-threads", "1",
-                "-c:v", "libvpx-vp9",
-                "-i", in_path,
-                "-vf", "fps=30",
-                os.path.join(frames_dir, "r_%04d.png"),
-            ]
-        else:
-            extract_cmd = [
-                ffmpeg,
-                "-y",
-                "-threads", "1",
-                "-i", in_path,
-                "-vf", "fps=30",
-                os.path.join(frames_dir, "r_%04d.png"),
-            ]
-        _run_ffmpeg(extract_cmd, timeout=25)
-
-        files = sorted(os.listdir(frames_dir))
-        if not files:
+            probe_cmd.extend(["-c:v", "libvpx-vp9"])
+        probe_cmd.extend([
+            "-i", in_path,
+            "-vf", "fps=30,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgba",
+            "pipe:1",
+        ])
+        proc = _run_ffmpeg(probe_cmd, timeout=18)
+        raw_data = proc.stdout
+        frame_byte_size = 512 * 512 * 4
+        n_frames = len(raw_data) // frame_byte_size
+        if n_frames == 0:
             raise RuntimeError("Не удалось извлечь кадры из видео")
 
-        if len(files) > 88:
-            indices = np.linspace(0, len(files) - 1, 88).astype(int)
-            files = [files[i] for i in indices]
+        all_frames = []
+        for i in range(n_frames):
+            chunk = raw_data[i * frame_byte_size : (i + 1) * frame_byte_size]
+            all_frames.append(Image.frombuffer("RGBA", (512, 512), chunk, "raw", "RGBA", 0, 1).copy())
+        del raw_data
 
-        min_x, min_y = 10**9, 10**9
+        if len(all_frames) > 88:
+            indices = np.linspace(0, len(all_frames) - 1, 88).astype(int)
+            all_frames = [all_frames[i] for i in indices]
+
+        min_x, min_y = 512, 512
         max_x, max_y = -1, -1
-        for fn in files:
-            with Image.open(os.path.join(frames_dir, fn)) as im:
-                rgba = im.convert("RGBA")
-                arr = np.array(rgba, dtype=np.uint8)
-                ys, xs = np.where(arr[:, :, 3] > 10)
-                if len(xs) > 0:
-                    min_x = min(min_x, int(xs.min()))
-                    max_x = max(max_x, int(xs.max()))
-                    min_y = min(min_y, int(ys.min()))
-                    max_y = max(max_y, int(ys.max()))
+        for img in all_frames:
+            arr = np.asarray(img, dtype=np.uint8)
+            ys, xs = np.where(arr[:, :, 3] > 10)
+            if len(xs) > 0:
+                min_x = min(min_x, int(xs.min()))
+                max_x = max(max_x, int(xs.max()))
+                min_y = min(min_y, int(ys.min()))
+                max_y = max(max_y, int(ys.max()))
 
-        with Image.open(os.path.join(frames_dir, files[0])) as first_im:
-            w, h = first_im.size
         if max_x < min_x or max_y < min_y:
-            x0, y0, x1, y1 = 0, 0, w, h
+            x0, y0, x1, y1 = 0, 0, 512, 512
         else:
             x0, y0, x1, y1 = min_x, min_y, max_x + 1, max_y + 1
 
@@ -410,14 +414,13 @@ def _process_video_to_webm(file_bytes, ext=".webm"):
         ox, oy = (512 - nw) // 2, (512 - nh) // 2
 
         fitted_frames = []
-        for fn in files:
-            with Image.open(os.path.join(frames_dir, fn)) as im:
-                rgba = im.convert("RGBA")
-                cropped = rgba.crop((x0, y0, x1, y1)).resize((nw, nh), Image.Resampling.LANCZOS)
-                canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
-                canvas.paste(cropped, (ox, oy), cropped)
-                fitted_frames.append(canvas)
+        for img in all_frames:
+            cropped = img.crop((x0, y0, x1, y1)).resize((nw, nh), Image.Resampling.BILINEAR)
+            canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+            canvas.paste(cropped, (ox, oy), cropped)
+            fitted_frames.append(canvas)
 
+        del all_frames
         webm_bytes = _encode_frames_to_webm_under_64k(fitted_frames, fps=30)
         del fitted_frames
         gc.collect()
@@ -438,10 +441,8 @@ def _process_gif_or_webp_anim(file_bytes):
         durations.append(max(20, int(im.info.get("duration", 40))))
 
     total_sec = sum(durations) / 1000.0
-    avg_fps = n_frames / max(0.05, total_sec)
-    target_fps = 30 if avg_fps <= 35 else 60
     out_sec = min(MAX_DURATION_SEC, max(0.1, total_sec))
-    max_out_frames = max(2, int(round(out_sec * target_fps)))
+    max_out_frames = max(2, min(88, int(round(out_sec * 30))))
 
     if n_frames > max_out_frames:
         indices = np.linspace(0, n_frames - 1, max_out_frames).astype(int)
@@ -455,7 +456,7 @@ def _process_gif_or_webp_anim(file_bytes):
     for idx in indices:
         im.seek(int(idx))
         rgba = im.convert("RGBA").copy()
-        arr = np.array(rgba, dtype=np.uint8)
+        arr = np.asarray(rgba, dtype=np.uint8)
         ys, xs = np.where(arr[:, :, 3] > 10)
         if len(xs) > 0:
             min_x = min(min_x, int(xs.min()))
@@ -481,7 +482,7 @@ def _process_gif_or_webp_anim(file_bytes):
 
     fitted = []
     for rgba in raw_frames:
-        cropped = rgba.crop((x0, y0, x1, y1)).resize((nw, nh), Image.Resampling.LANCZOS)
+        cropped = rgba.crop((x0, y0, x1, y1)).resize((nw, nh), Image.Resampling.BILINEAR)
         canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
         canvas.paste(cropped, (ox, oy), cropped)
         fitted.append(canvas)
@@ -496,12 +497,6 @@ def _process_gif_or_webp_anim(file_bytes):
 
 
 def crop_media_to_512(file_bytes, orig_name="item.png"):
-    """
-    Обрезает TGS, JSON (Lottie), PNG, JPG/JPEG, WEBP, GIF, WEBM, MP4 до краёв 512x512
-    с учётом полной амплитуды движения, скоростью <= 3 сек, FPS 30/60 и весом <= 64 КБ.
-    Возвращает (out_filename, out_bytes, sticker_format):
-      - sticker_format: "animated" (.tgs), "video" (.webm) или "static" (.png)
-    """
     ext = os.path.splitext(orig_name)[1].lower()
     stem = os.path.splitext(os.path.basename(orig_name))[0] or "sticker"
 
@@ -526,7 +521,7 @@ def crop_media_to_512(file_bytes, orig_name="item.png"):
         if ext in (".gif", ".webp"):
             out_ext, out_bytes = _process_gif_or_webp_anim(file_bytes)
             fmt = "video" if out_ext == ".webm" else "static"
-            return f"{stem}{out_ext}", out_bytes, "static" if fmt == "static" else "video"
+            return f"{stem}{out_ext}", out_bytes, fmt
 
         im = Image.open(io.BytesIO(file_bytes))
         rgba = _strip_solid_bg_if_opaque(im.convert("RGBA"))
