@@ -21,7 +21,7 @@ try:
 except Exception:
     LottieAnimation = None
 
-MAX_BYTES_64K = 63500
+MAX_BYTES_64K = 63000
 MAX_DURATION_SEC = 2.95
 
 
@@ -31,7 +31,7 @@ def _get_ffmpeg():
     return FFMPEG_BIN
 
 
-def _run_ffmpeg(cmd, timeout=18):
+def _run_ffmpeg(cmd, timeout=20):
     proc = subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -166,6 +166,56 @@ def _round_lottie_floats(obj, decimals=2):
     return obj
 
 
+def _sanitize_lottie_for_telegram(lottie_dict):
+    """Удаляет запрещённые для Telegram TGS поля (выражения, эффекты, маркеры, пустые/invalid layers)."""
+    for bad_root in ("markers", "fonts", "chars", "meta", "metadata", "props", "mb"):
+        lottie_dict.pop(bad_root, None)
+
+    def _clean_node(node):
+        if isinstance(node, dict):
+            node.pop("x", None)
+            node.pop("ef", None)
+            for k in list(node.keys()):
+                _clean_node(node[k])
+        elif isinstance(node, list):
+            for item in node:
+                _clean_node(item)
+
+    _clean_node(lottie_dict)
+
+    # Telegram TGS поддерживает ty: 0 (precomp), 1 (solid), 2 (image), 3 (null), 4 (shape)
+    allowed_layer_types = {0, 1, 2, 3, 4}
+
+    def _filter_layers(layers_list):
+        if not isinstance(layers_list, list):
+            return []
+        valid = []
+        for ly in layers_list:
+            if not isinstance(ly, dict):
+                continue
+            if ly.get("ty") not in allowed_layer_types:
+                continue
+            ly.pop("ef", None)
+            ly.pop("sy", None)
+            ly.pop("mb", None)
+            if "ddd" not in ly:
+                ly["ddd"] = 0
+            valid.append(ly)
+        return valid
+
+    lottie_dict["layers"] = _filter_layers(lottie_dict.get("layers"))
+    assets = lottie_dict.get("assets")
+    if isinstance(assets, list):
+        clean_assets = []
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            if "layers" in asset:
+                asset["layers"] = _filter_layers(asset["layers"])
+            clean_assets.append(asset)
+        lottie_dict["assets"] = clean_assets
+
+
 def _compute_lottie_union_bbox(lottie_dict, alpha_threshold=10):
     w = int(lottie_dict.get("w") or 512)
     h = int(lottie_dict.get("h") or 512)
@@ -237,12 +287,39 @@ def _transform_lottie_to_512(lottie_dict):
     if abs(time_scale - 1.0) > 1e-4 or orig_fr != target_fr:
         _scale_lottie_keyframes_and_layers(lottie_dict, time_scale, target_fr)
 
-    new_ip = int(round(float(lottie_dict.get("ip") or 0)))
-    new_op = max(new_ip + 1, min(new_ip + int(target_fr * 3), int(round(float(lottie_dict.get("op") or target_fr)))))
+    raw_ip = float(lottie_dict.get("ip") or 0.0)
+    raw_op = float(lottie_dict.get("op") or float(target_fr))
+    span = max(1, int(round(raw_op - raw_ip)))
+    max_allowed_frames = (target_fr * 3) - 1
+    span = min(span, max_allowed_frames)
+
+    if abs(raw_ip) > 1e-3:
+        def _shift_time(node, delta):
+            if isinstance(node, dict):
+                for k in ("ip", "op", "st"):
+                    if k in node and isinstance(node[k], (int, float)):
+                        node[k] = round(node[k] - delta, 3)
+                if "t" in node and isinstance(node["t"], (int, float)) and ("s" in node or "e" in node or "i" in node or "o" in node or "h" in node):
+                    node["t"] = round(node["t"] - delta, 3)
+                for v in node.values():
+                    _shift_time(v, delta)
+            elif isinstance(node, list):
+                for it in node:
+                    _shift_time(it, delta)
+
+        _shift_time(lottie_dict, raw_ip)
+
+    new_ip = 0
+    new_op = max(1, span)
     lottie_dict["ip"] = new_ip
     lottie_dict["op"] = new_op
     lottie_dict["fr"] = target_fr
     lottie_dict["tgs"] = 1
+    lottie_dict["ddd"] = 0
+    if "v" not in lottie_dict or not isinstance(lottie_dict["v"], str):
+        lottie_dict["v"] = "5.5.2"
+
+    _sanitize_lottie_for_telegram(lottie_dict)
 
     x0, y0, x1, y1 = _compute_lottie_union_bbox(lottie_dict)
     cw = max(1.0, float(x1 - x0))
@@ -259,7 +336,17 @@ def _transform_lottie_to_512(lottie_dict):
         root_ind += 1
 
     for ly in layers:
-        if isinstance(ly, dict) and "parent" not in ly:
+        if not isinstance(ly, dict):
+            continue
+        if ly.get("ddd") == 1:
+            ly["ddd"] = 0
+            ks = ly.get("ks")
+            if isinstance(ks, dict):
+                ks.pop("rx", None)
+                ks.pop("ry", None)
+                ks.pop("rz", None)
+                ks.pop("or", None)
+        if "parent" not in ly:
             ly["parent"] = root_ind
 
     root_null = {
@@ -289,6 +376,13 @@ def _transform_lottie_to_512(lottie_dict):
     gz = b""
     for dec in (2, 1, 0):
         cleaned = _round_lottie_floats(lottie_dict, dec)
+        cleaned["v"] = str(lottie_dict.get("v", "5.5.2"))
+        cleaned["fr"] = int(target_fr)
+        cleaned["w"] = 512
+        cleaned["h"] = 512
+        cleaned["ip"] = int(new_ip)
+        cleaned["op"] = int(new_op)
+        cleaned["tgs"] = 1
         raw = json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         gz = gzip.compress(raw, compresslevel=6)
         if len(gz) <= MAX_BYTES_64K:
@@ -337,7 +431,7 @@ def _encode_frames_to_webm_under_64k(frames_rgba, fps=30):
                 input=bytes(raw_pipe),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=18,
+                timeout=20,
             )
             if proc.returncode != 0:
                 err = proc.stderr.decode("utf-8", errors="ignore")[-300:]
@@ -371,7 +465,7 @@ def _process_video_to_webm(file_bytes, ext=".webm"):
             "-pix_fmt", "rgba",
             "pipe:1",
         ])
-        proc = _run_ffmpeg(probe_cmd, timeout=18)
+        proc = _run_ffmpeg(probe_cmd, timeout=20)
         raw_data = proc.stdout
         frame_byte_size = 512 * 512 * 4
         n_frames = len(raw_data) // frame_byte_size
