@@ -167,7 +167,6 @@ def _round_lottie_floats(obj, decimals=2):
 
 
 def _sanitize_lottie_for_telegram(lottie_dict):
-    """Удаляет запрещённые для Telegram TGS поля (выражения, эффекты, маркеры, пустые/invalid layers)."""
     for bad_root in ("markers", "fonts", "chars", "meta", "metadata", "props", "mb"):
         lottie_dict.pop(bad_root, None)
 
@@ -183,7 +182,6 @@ def _sanitize_lottie_for_telegram(lottie_dict):
 
     _clean_node(lottie_dict)
 
-    # Telegram TGS поддерживает ty: 0 (precomp), 1 (solid), 2 (image), 3 (null), 4 (shape)
     allowed_layer_types = {0, 1, 2, 3, 4}
 
     def _filter_layers(layers_list):
@@ -226,13 +224,17 @@ def _compute_lottie_union_bbox(lottie_dict, alpha_threshold=10):
     op = float(lottie_dict.get("op") or 60.0)
     total_frames = max(1, int(round(op - ip)))
 
-    probe_size = 128
+    probe_size = 192
     scale_probe = probe_size / float(max(1, max(w, h)))
-    pw = max(24, int(round(w * scale_probe)))
-    ph = max(24, int(round(h * scale_probe)))
+    pw = max(32, int(round(w * scale_probe)))
+    ph = max(32, int(round(h * scale_probe)))
 
-    step = max(1, int(math.ceil(total_frames / 16.0)))
-    indices = list(range(0, total_frames, step))
+    # Проверяем до 60 равномерных кадров + обязательно первый, средний и последний,
+    # чтобы не пропустить быстрые вылеты элементов (язык, хвост, крылья и т.д.)
+    if total_frames <= 60:
+        indices = list(range(total_frames))
+    else:
+        indices = sorted(set(np.linspace(0, total_frames - 1, 60).astype(int).tolist()))
 
     raw_bytes = json.dumps(lottie_dict, separators=(",", ":")).encode("utf-8")
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
@@ -265,10 +267,11 @@ def _compute_lottie_union_bbox(lottie_dict, alpha_threshold=10):
 
     inv_x = w / float(pw)
     inv_y = h / float(ph)
-    x0 = max(0, int(math.floor(min_x * inv_x)) - 2)
-    y0 = max(0, int(math.floor(min_y * inv_y)) - 2)
-    x1 = min(w, int(math.ceil((max_x + 1) * inv_x)) + 2)
-    y1 = min(h, int(math.ceil((max_y + 1) * inv_y)) + 2)
+    pad = max(4, int(round(max(w, h) * 0.015)))
+    x0 = max(0, int(math.floor(min_x * inv_x)) - pad)
+    y0 = max(0, int(math.floor(min_y * inv_y)) - pad)
+    x1 = min(w, int(math.ceil((max_x + 1) * inv_x)) + pad)
+    y1 = min(h, int(math.ceil((max_y + 1) * inv_y)) + pad)
     if x1 <= x0 or y1 <= y0:
         return (0, 0, w, h)
     return (x0, y0, x1, y1)
@@ -335,6 +338,10 @@ def _transform_lottie_to_512(lottie_dict):
     while root_ind in used_inds:
         root_ind += 1
 
+    # Собираем множество всех существующих ind на верхнем уровне.
+    # Привязываем к CropRoot512 ТОЛЬКО те слои, у которых НЕТ валидного родителя в корневой композиции!
+    # Иначе (если у слоя parent указывает на несуществующий ind или на другого родителя с тем же ind)
+    # происходит двойное масштабирование и увод объекта за пределы экрана!
     for ly in layers:
         if not isinstance(ly, dict):
             continue
@@ -346,7 +353,9 @@ def _transform_lottie_to_512(lottie_dict):
                 ks.pop("ry", None)
                 ks.pop("rz", None)
                 ks.pop("or", None)
-        if "parent" not in ly:
+
+        p_val = ly.get("parent")
+        if p_val is None or p_val not in used_inds or p_val == ly.get("ind"):
             ly["parent"] = root_ind
 
     root_null = {
