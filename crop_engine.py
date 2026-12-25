@@ -214,7 +214,7 @@ def _sanitize_lottie_for_telegram(lottie_dict):
         lottie_dict["assets"] = clean_assets
 
 
-def _compute_lottie_union_bbox(lottie_dict, alpha_threshold=10):
+def _compute_lottie_union_bbox(lottie_dict, alpha_threshold=8):
     w = int(lottie_dict.get("w") or 512)
     h = int(lottie_dict.get("h") or 512)
     if LottieAnimation is None:
@@ -224,17 +224,18 @@ def _compute_lottie_union_bbox(lottie_dict, alpha_threshold=10):
     op = float(lottie_dict.get("op") or 60.0)
     total_frames = max(1, int(round(op - ip)))
 
-    probe_size = 192
-    scale_probe = probe_size / float(max(1, max(w, h)))
-    pw = max(32, int(round(w * scale_probe)))
-    ph = max(32, int(round(h * scale_probe)))
+    # Для крупных сцен (2000-3000 px) повышаем разрешение сканирования,
+    # чтобы тонкие линии и края объекта не терялись при даунскейле.
+    max_dim = max(1, max(w, h))
+    probe_size = 384 if max_dim >= 1200 else 256
+    scale_probe = probe_size / float(max_dim)
+    pw = max(64, int(round(w * scale_probe)))
+    ph = max(64, int(round(h * scale_probe)))
 
-    # Проверяем до 60 равномерных кадров + обязательно первый, средний и последний,
-    # чтобы не пропустить быстрые вылеты элементов (язык, хвост, крылья и т.д.)
-    if total_frames <= 60:
+    if total_frames <= 75:
         indices = list(range(total_frames))
     else:
-        indices = sorted(set(np.linspace(0, total_frames - 1, 60).astype(int).tolist()))
+        indices = sorted(set(np.linspace(0, total_frames - 1, 75).astype(int).tolist()))
 
     raw_bytes = json.dumps(lottie_dict, separators=(",", ":")).encode("utf-8")
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
@@ -267,11 +268,13 @@ def _compute_lottie_union_bbox(lottie_dict, alpha_threshold=10):
 
     inv_x = w / float(pw)
     inv_y = h / float(ph)
-    pad = max(4, int(round(max(w, h) * 0.015)))
-    x0 = max(0, int(math.floor(min_x * inv_x)) - pad)
-    y0 = max(0, int(math.floor(min_y * inv_y)) - pad)
-    x1 = min(w, int(math.ceil((max_x + 1) * inv_x)) + pad)
-    y1 = min(h, int(math.ceil((max_y + 1) * inv_y)) + pad)
+    # Увеличиваем защитный отступ с учётом шага одного пикселя probe-буфера
+    pad_x = max(6, int(math.ceil(inv_x * 2.5)))
+    pad_y = max(6, int(math.ceil(inv_y * 2.5)))
+    x0 = max(0, int(math.floor(min_x * inv_x)) - pad_x)
+    y0 = max(0, int(math.floor(min_y * inv_y)) - pad_y)
+    x1 = min(w, int(math.ceil((max_x + 1) * inv_x)) + pad_x)
+    y1 = min(h, int(math.ceil((max_y + 1) * inv_y)) + pad_y)
     if x1 <= x0 or y1 <= y0:
         return (0, 0, w, h)
     return (x0, y0, x1, y1)
@@ -324,28 +327,10 @@ def _transform_lottie_to_512(lottie_dict):
 
     _sanitize_lottie_for_telegram(lottie_dict)
 
-    x0, y0, x1, y1 = _compute_lottie_union_bbox(lottie_dict)
-    cw = max(1.0, float(x1 - x0))
-    ch = max(1.0, float(y1 - y0))
-    scale_factor = 512.0 / max(cw, ch)
-
-    cx = (x0 + x1) / 2.0
-    cy = (y0 + y1) / 2.0
-
+    # Сначала нормализуем 3D-слои, чтобы рендер границ и итоговый рендер совпадали 1-в-1
     layers = lottie_dict.get("layers", [])
-    used_inds = {ly.get("ind") for ly in layers if isinstance(ly, dict) and "ind" in ly}
-    root_ind = 9999
-    while root_ind in used_inds:
-        root_ind += 1
-
-    # Собираем множество всех существующих ind на верхнем уровне.
-    # Привязываем к CropRoot512 ТОЛЬКО те слои, у которых НЕТ валидного родителя в корневой композиции!
-    # Иначе (если у слоя parent указывает на несуществующий ind или на другого родителя с тем же ind)
-    # происходит двойное масштабирование и увод объекта за пределы экрана!
     for ly in layers:
-        if not isinstance(ly, dict):
-            continue
-        if ly.get("ddd") == 1:
+        if isinstance(ly, dict) and ly.get("ddd") == 1:
             ly["ddd"] = 0
             ks = ly.get("ks")
             if isinstance(ks, dict):
@@ -354,8 +339,49 @@ def _transform_lottie_to_512(lottie_dict):
                 ks.pop("rz", None)
                 ks.pop("or", None)
 
+    x0, y0, x1, y1 = _compute_lottie_union_bbox(lottie_dict)
+    cw = max(1.0, float(x1 - x0))
+    ch = max(1.0, float(y1 - y0))
+    scale_factor = 512.0 / max(cw, ch)
+
+    cx = (x0 + x1) / 2.0
+    cy = (y0 + y1) / 2.0
+
+    # В After Effects / Lottie у Null-слоя (ty=3) и некоторых версий rlottie
+    # якорная точка "a" у Null может игнорироваться, если у него нулевой размер!
+    # Поэтому у CropRoot512 ставим a = [0, 0, 0], а смещение задаём напрямую через p:
+    # point' = (point - center) * scale + 256  =>  p = [256 - cx * scale, 256 - cy * scale, 0]
+    tx = 256.0 - cx * scale_factor
+    ty = 256.0 - cy * scale_factor
+
+    used_inds = {ly.get("ind") for ly in layers if isinstance(ly, dict) and "ind" in ly}
+    root_ind = 9999
+    while root_ind in used_inds:
+        root_ind += 1
+
+    # Проверяем цепочки родителей на циклы и на наличие валидного предка
+    parent_map = {}
+    for ly in layers:
+        if isinstance(ly, dict) and "ind" in ly:
+            parent_map[ly["ind"]] = ly.get("parent")
+
+    def _has_valid_root_ancestor(ind):
+        visited = set()
+        cur = parent_map.get(ind)
+        while cur is not None:
+            if cur in visited or cur == ind:
+                return False
+            if cur not in parent_map:
+                return False
+            visited.add(cur)
+            cur = parent_map.get(cur)
+        return True
+
+    for ly in layers:
+        if not isinstance(ly, dict):
+            continue
         p_val = ly.get("parent")
-        if p_val is None or p_val not in used_inds or p_val == ly.get("ind"):
+        if p_val is None or p_val not in parent_map or not _has_valid_root_ancestor(ly.get("ind")):
             ly["parent"] = root_ind
 
     root_null = {
@@ -367,9 +393,9 @@ def _transform_lottie_to_512(lottie_dict):
         "ks": {
             "o": {"a": 0, "k": 100},
             "r": {"a": 0, "k": 0},
-            "p": {"a": 0, "k": [256, 256, 0]},
-            "a": {"a": 0, "k": [round(cx, 2), round(cy, 2), 0]},
-            "s": {"a": 0, "k": [round(scale_factor * 100.0, 2), round(scale_factor * 100.0, 2), 100]},
+            "p": {"a": 0, "k": [round(tx, 3), round(ty, 3), 0]},
+            "a": {"a": 0, "k": [0, 0, 0]},
+            "s": {"a": 0, "k": [round(scale_factor * 100.0, 3), round(scale_factor * 100.0, 3), 100]},
         },
         "ao": 0,
         "ip": new_ip,
